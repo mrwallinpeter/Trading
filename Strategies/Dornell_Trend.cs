@@ -1,5 +1,6 @@
 ﻿#region Using declarations
 using System;
+using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.Windows.Media;
 using NinjaTrader.Cbi;
@@ -21,11 +22,15 @@ namespace NinjaTrader.NinjaScript.Strategies
     //   slopeATR = slope / ATR                            comparable across volatility regimes
     //   Uptrend starts when, for ConfirmBars bars in a row:
     //     close > SMA, slopeATR >= StartThreshold, and the SMA rose on at least
-    //     MinConsistentBars of the last k bars (0 = off; rejects a V-shape in the window).
+    //     MinConsistentBars of the last k bars (0 = off; rejects a V-shape in the window),
+    //     and the bar that completes the start is green (optional).
     //   Uptrend ends on whichever comes first:
     //     price: close < SMA and the close is at least FallATR x ATR below the highest
     //            close of the last FallBars bars;
     //     slope (backup, for slow roll-overs): slopeATR < EndThreshold.
+    //   Either must hold for EndConfirmBars bars in a row; for the price rule the move
+    //   triggers once and the close must then stay below the SMA. A confirmed opposite
+    //   start ends the trend at once ("reversal").
     //   Downtrends mirror this.
     //
     // Hindsight segment (drawn as a line on the SMA, labelled when the trend ends):
@@ -46,12 +51,21 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double slope = double.NaN, slopeAtr = double.NaN;
         private int upBars, downBars;
         private double fallUp = double.NaN, riseDown = double.NaN;
+        // End confirmation: consecutive bars the end conditions have held.
+        private bool priceEndArmed;
+        private int priceEndStreak, slopeEndStreak;
 
         // Active segment (absolute bar indexes).
         private int segId;
         private int segStartBar = -1, segConfirmBar = -1, segPeakBar = -1;
         private double segPeakSma;
         private int lastSegEndBar;
+
+        // Labels of trends that end close together are stacked instead of overlapping.
+        private struct LabelSlot { public int Bar, Side, Level; }
+        private readonly List<LabelSlot> labelSlots = new List<LabelSlot>();
+        private const int LabelProximityBars = 25;
+        private const int LabelOffsetPixels = 40, LabelStackPixels = 70;
 
         protected override void OnStateChange()
         {
@@ -71,9 +85,11 @@ namespace NinjaTrader.NinjaScript.Strategies
                 StartThreshold = 0.08;
                 ConfirmBars = 1;
                 MinConsistentBars = 4;
+                RequireCandleColour = true;
                 FallBars = 3;
                 FallATR = 1.0;
                 EndThreshold = 0.0;
+                EndConfirmBars = 2;
                 PivotLookback = 20;
 
                 ShowShading = true;
@@ -100,10 +116,12 @@ namespace NinjaTrader.NinjaScript.Strategies
                 downShade = MakeShade(Colors.Firebrick);
 
                 state = upStreak = downStreak = 0;
+                ResetEndConfirmation();
                 slope = slopeAtr = double.NaN;
                 segId = 0;
                 segStartBar = segConfirmBar = segPeakBar = -1;
                 lastSegEndBar = 0;
+                labelSlots.Clear();
             }
         }
 
@@ -151,11 +169,29 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (state != 0 && state * (sma[0] - segPeakSma) > 0)
             { segPeakSma = sma[0]; segPeakBar = CurrentBar; }
 
-            if (state == 1 && (priceEndUp || slopeAtr < EndThreshold)) EndSegment(priceEndUp ? "price" : "slope");
-            else if (state == -1 && (priceEndDown || slopeAtr > -EndThreshold)) EndSegment(priceEndDown ? "price" : "slope");
+            // End confirmation over EndConfirmBars consecutive bars:
+            //   price: the move against the trend triggers once, then the close must stay on
+            //          the wrong side of the SMA (a close back on the trend side cancels it);
+            //   slope: the slope must stay below the backup end threshold.
+            if (state != 0)
+            {
+                bool wrongSide = state > 0 ? Close[0] < sma[0] : Close[0] > sma[0];
+                if (!wrongSide) priceEndArmed = false;
+                if (state > 0 ? priceEndUp : priceEndDown) priceEndArmed = true;
+                priceEndStreak = priceEndArmed ? priceEndStreak + 1 : 0;
+                bool slopeEnd = state > 0 ? slopeAtr < EndThreshold : slopeAtr > -EndThreshold;
+                slopeEndStreak = slopeEnd ? slopeEndStreak + 1 : 0;
+                if (priceEndStreak >= EndConfirmBars) EndSegment("price");
+                else if (slopeEndStreak >= EndConfirmBars) EndSegment("slope");
+            }
 
-            if (state != 1 && upStreak >= ConfirmBars) StartSegment(1);
-            else if (state != -1 && downStreak >= ConfirmBars) StartSegment(-1);
+            // The bar that completes the start must close in the trend direction.
+            // A confirmed opposite start ends a trend whose end is still being confirmed.
+            bool green = Close[0] > Open[0], red = Close[0] < Open[0];
+            if (state != 1 && upStreak >= ConfirmBars && (!RequireCandleColour || green))
+            { if (state == -1) EndSegment("reversal"); StartSegment(1); }
+            else if (state != -1 && downStreak >= ConfirmBars && (!RequireCandleColour || red))
+            { if (state == 1) EndSegment("reversal"); StartSegment(-1); }
 
             if (state != 0)
             {
@@ -171,9 +207,16 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
         }
 
+        private void ResetEndConfirmation()
+        {
+            priceEndArmed = false;
+            priceEndStreak = slopeEndStreak = 0;
+        }
+
         private void StartSegment(int direction)
         {
             state = direction;
+            ResetEndConfirmation();
             segId++;
             segConfirmBar = CurrentBar;
             // Turning point: the SMA extreme against the trend within the pivot search,
@@ -215,15 +258,29 @@ namespace NinjaTrader.NinjaScript.Strategies
                         direction > 0 ? "UP" : "DOWN", bars, smaMove, priceMove, avgSlope,
                         avgAtr > 0 ? avgSlope / avgAtr : double.NaN,
                         segConfirmBar - segStartBar, CurrentBar - segPeakBar, reason);
+                    int level = NextLabelLevel(segPeakBar, direction);
                     Draw.Text(this, "DT_Label_" + segId, false, text, endAgo, extreme,
-                        direction > 0 ? 40 : -40, direction > 0 ? Brushes.ForestGreen : Brushes.Firebrick,
+                        direction * (LabelOffsetPixels + level * LabelStackPixels),
+                        direction > 0 ? Brushes.ForestGreen : Brushes.Firebrick,
                         new SimpleFont("Arial", 10), System.Windows.TextAlignment.Center,
                         Brushes.Transparent, Brushes.White, 75);
                 }
             }
             state = 0;
+            ResetEndConfirmation();
             lastSegEndBar = segPeakBar;
             segStartBar = segConfirmBar = segPeakBar = -1;
+        }
+
+        // Lowest free stack level on this side (above for up, below for down) among
+        // labels placed within the last LabelProximityBars bars.
+        private int NextLabelLevel(int bar, int side)
+        {
+            labelSlots.RemoveAll(s => bar - s.Bar > LabelProximityBars);
+            int level = 0;
+            while (labelSlots.Exists(s => s.Side == side && s.Level == level)) level++;
+            labelSlots.Add(new LabelSlot { Bar = bar, Side = side, Level = level });
+            return level;
         }
 
         private void DrawSegmentLine(int endBar, DashStyleHelper style)
@@ -245,10 +302,11 @@ namespace NinjaTrader.NinjaScript.Strategies
             {
                 int startAgo = CurrentBar - segStartBar;
                 double soFar = startAgo > 0 ? (sma[0] - sma[startAgo]) / startAgo : double.NaN;
-                text += string.Format("\nTrend: {0} bars since turn, confirmed after {1}, slope so far {2:+0.000;-0.000} pts/bar",
-                    startAgo, segConfirmBar - segStartBar, soFar);
+                text += string.Format("\nTrend: {0} bars since turn, confirmed after {1}, slope so far {2:+0.000;-0.000} pts/bar\nEnd confirmation: price {3}/{5}, slope {4}/{5} bars",
+                    startAgo, segConfirmBar - segStartBar, soFar, priceEndStreak, slopeEndStreak, EndConfirmBars);
             }
-            Draw.TextFixed(this, "DT_Info", text, TextPosition.TopLeft);
+            Draw.TextFixed(this, "DT_Info", text, TextPosition.BottomLeft, Brushes.Black,
+                new SimpleFont("Arial", 11), Brushes.Gray, Brushes.White, 85);
         }
 
         #region Properties
@@ -284,8 +342,12 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         [NinjaScriptProperty]
         [Range(0, 500)]
-        [Display(Name = "Turning point search (bars back)", GroupName = "02 - Trend start", Order = 3)]
+        [Display(Name = "Turning point search (bars back)", GroupName = "02 - Trend start", Order = 4)]
         public int PivotLookback { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Start: signal bar green (up) / red (down)", GroupName = "02 - Trend start", Order = 3)]
+        public bool RequireCandleColour { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 100)]
@@ -301,6 +363,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Range(-10.0, 10.0)]
         [Display(Name = "End (backup): slope below (ATR per bar)", GroupName = "03 - Trend end", Order = 2)]
         public double EndThreshold { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "End: bars to confirm", GroupName = "03 - Trend end", Order = 3)]
+        public int EndConfirmBars { get; set; }
 
         [NinjaScriptProperty]
         [Display(Name = "Show trend shading", GroupName = "04 - Chart", Order = 0)]
