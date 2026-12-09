@@ -2,6 +2,10 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Text;
 using System.Windows.Media;
 using NinjaTrader.Cbi;
 using NinjaTrader.Data;
@@ -34,7 +38,17 @@ namespace NinjaTrader.NinjaScript.Strategies
     //   time exit     if the best move since entry has not reached +TimeExitMinPoints
     //                 after TimeExitMinutes, exit at market (checked in every phase);
     //   session close.
-    // A stop that would already be through the market is replaced by a market exit.
+    // The stop is a real stop order on the 1m series, moved at T1 and while trailing, so
+    // backtests check it every minute. A stop that would already be through the market
+    // is replaced by a market exit.
+    //
+    // Research export (optional, off by default): writes a folder per run with
+    //   Trades.csv      one row per closed trade (entry, exit, points, MFE/MAE, exit reason);
+    //   TradePaths.csv  one row per 1m bar while in a trade (open P&L, excursions, stop);
+    //   Parameters.csv  the settings used.
+    // Dropbox/Trading/NinjaTrader/Testscripts/Dornell_Trade_Paths.py plots the paths; with
+    // "Make trade-path chart when done" on, the strategy runs it on its own export when the
+    // backtest ends (State.Terminated) and the PNG opens in the default image viewer.
     //
     // Live detection (known at each bar close, shown as background shading):
     //   slope    = (SMA[0] - SMA[k]) / k                  points per bar
@@ -71,6 +85,8 @@ namespace NinjaTrader.NinjaScript.Strategies
         private const int MinuteSeries = 4;
         private int tradeNumber;
         private string activeSignal;        // unique entry name per trade, so stops never carry over
+        private string stopName;            // the trade's stop order name ("Stop_<trade number>")
+        private Order stopOrder;            // working stop order, null when none
         private bool entryPending, exitPending, t1Hit, t2Hit;
         private bool activeIsTrend;         // the open trade came from the trend entry
         private int tradeDir;               // +1 long, -1 short
@@ -78,6 +94,19 @@ namespace NinjaTrader.NinjaScript.Strategies
         private DateTime entryTime = DateTime.MinValue;
         private double entryPrice = double.NaN, bestPrice = double.NaN, currentStop = double.NaN;
         private Brush upShade, downShade;
+
+        // Research export (null when off). Path rows are written on each 1m close in a trade.
+        private StreamWriter exportPaths, exportTrades;
+        private int exportBars;
+        private double exportEntryQty, exportEntryValue, exportExitQty, exportExitValue;
+        private double exportMfe, exportMae;
+        private DateTime exportExitTime;
+        private string exportExitName;
+        private string exportRunFolder;     // this run's export folder (for the Python chart)
+        // Written to Parameters.csv so the dashboard shows when trading logic changed between
+        // runs. Change it whenever entries, exits or trend detection change.
+        private const string CodeVersion = "2026-12-09 stops as 1m stop orders";
+        private int exportTradeCount;
 
         // Live state.
         private int state;                  // +1 uptrend, -1 downtrend, 0 none
@@ -152,6 +181,12 @@ namespace NinjaTrader.NinjaScript.Strategies
                 EnableTarget1 = true; Target1Points = 6; Target1StopBelow = 4;
                 EnableTarget2 = true; Target2Points = 12; TrailATR = 2.0;
                 EnableTimeExit = true; TimeExitMinutes = 30; TimeExitMinPoints = 3;
+                EnableExport = false;
+                ExportFolder = string.Empty;
+                RunPythonChart = true;
+                PythonExe = @"C:\Users\mrwal\AppData\Local\Python\bin\python.exe";
+                PythonScript = @"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\Testscripts\Dornell_Trade_Paths.py";
+                PythonArgs = "--max-minutes 180";
 
                 AddPlot(Brushes.Gray, "SMA");
                 // Multi-timeframe SMAs; they do not affect trend detection (the 15m/1h/4h
@@ -189,7 +224,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 macd15 = MACD(BarsArray[1], MACDFast, MACDSlow, MACDSmooth);
                 macdHist = double.NaN;
                 tradeNumber = 0;
-                activeSignal = null;
+                activeSignal = stopName = null;
+                stopOrder = null;
                 entryPending = activeIsTrend = false;
                 tradeDir = 0;
                 trendEnteredSeg = -1;
@@ -205,6 +241,12 @@ namespace NinjaTrader.NinjaScript.Strategies
                 lastSegEndBar = 0;
                 endedBar = -1;
                 labelSlots.Clear();
+                if (valid && EnableExport) ExportOpen();
+            }
+            else if (State == State.Terminated)
+            {
+                ExportClose();
+                RunTradeChart();
             }
         }
 
@@ -221,7 +263,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             // The 15m bar is processed after the 5m bar closing at the same time, so the
             // trend state it sees is already up to date.
             if (BarsInProgress == 1) { ProcessMACDEntry(); return; }
-            if (BarsInProgress == MinuteSeries) { ManagePosition(); return; }
+            if (BarsInProgress == MinuteSeries) { ExportPathRow(); ManagePosition(); return; }
             if (BarsInProgress != 0) return;
             Values[0][0] = sma[0];
             PlotTimeframeSMAs();
@@ -368,9 +410,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             activeIsTrend = isTrend;
             tradeDir = direction;
             activeSignal = prefix + (direction > 0 ? "Long_" : "Short_") + tradeNumber;
-            // The initial stop is set in ticks before the entry, so it applies from the fill.
-            if (EnableStopLoss && TickSize > 0)
-                SetStopLoss(activeSignal, CalculationMode.Ticks, Math.Max(1, Math.Round(StopPoints / TickSize)), false);
+            stopName = "Stop_" + tradeNumber;
+            // The initial stop is placed when the entry fills (OnExecutionUpdate).
             Order entry = direction > 0 ? EnterLong(MinuteSeries, Contracts, activeSignal)
                                         : EnterShort(MinuteSeries, Contracts, activeSignal);
             entryPending = entry != null;
@@ -438,13 +479,32 @@ namespace NinjaTrader.NinjaScript.Strategies
             double reference = State == State.Realtime
                 ? (dir > 0 ? Math.Min(close, GetCurrentBid()) : Math.Max(close, GetCurrentAsk())) : close;
             if (dir * (reference - stop) <= 0) { ExitNow(marketExitName); return; }
-            SetStopLoss(activeSignal, CalculationMode.Price, stop, false);
-            currentStop = stop;
+            SubmitStop(stop, Position.Quantity);
         }
 
+        // The stop is a stop-market exit order on the 1m series, live until cancelled, so a
+        // backtest checks it against every 1m bar (fill at the stop, or at the 1m open if
+        // price gaps through it). Submitting it again under the same name moves it.
+        // (SetStopLoss was checked only on the chart's own bars, e.g. every 15 minutes.)
+        private void SubmitStop(double price, int quantity)
+        {
+            if (quantity <= 0 || string.IsNullOrEmpty(activeSignal)) return;
+            Order order = tradeDir > 0 ? ExitLongStopMarket(MinuteSeries, true, quantity, price, stopName, activeSignal)
+                                       : ExitShortStopMarket(MinuteSeries, true, quantity, price, stopName, activeSignal);
+            if (order != null) stopOrder = order;
+            currentStop = price;
+        }
+
+        private void CancelStop()
+        {
+            if (stopOrder != null && !Order.IsTerminalState(stopOrder.OrderState)) CancelOrder(stopOrder);
+        }
+
+        // Market exit; the working stop is cancelled first so both cannot fill.
         private void ExitNow(string name)
         {
             exitPending = true;
+            CancelStop();
             if (Position.MarketPosition == MarketPosition.Long) ExitLong(MinuteSeries, Position.Quantity, name, activeSignal);
             else ExitShort(MinuteSeries, Position.Quantity, name, activeSignal);
         }
@@ -463,18 +523,41 @@ namespace NinjaTrader.NinjaScript.Strategies
             exitPending = t1Hit = t2Hit = false;
             entryTime = DateTime.MinValue;
             entryPrice = bestPrice = currentStop = double.NaN;
+            exportBars = 0;
+            exportEntryQty = exportEntryValue = exportExitQty = exportExitValue = 0;
+            exportMfe = exportMae = 0;
+            exportExitTime = DateTime.MinValue;
+            exportExitName = null;
         }
 
         // The first entry fill starts the trade clock and sets the reference prices.
         protected override void OnExecutionUpdate(Execution execution, string executionId, double price,
             int quantity, MarketPosition marketPosition, string orderId, DateTime time)
         {
-            if (execution == null || execution.Order == null || execution.Order.Name != activeSignal) return;
-            if (entryTime != DateTime.MinValue) return;
-            entryTime = time;
-            entryPrice = bestPrice = price;
-            int dir = execution.Order.OrderAction == OrderAction.Buy ? 1 : -1;
-            currentStop = EnableStopLoss ? entryPrice - dir * StopPoints : double.NaN;
+            if (execution == null || execution.Order == null) return;
+            OrderAction action = execution.Order.OrderAction;
+            if (execution.Order.Name == activeSignal)
+            {
+                exportEntryQty += quantity;
+                exportEntryValue += price * quantity;
+                if (entryTime == DateTime.MinValue)
+                {
+                    entryTime = time;
+                    entryPrice = bestPrice = price;
+                    if (EnableStopLoss)
+                        currentStop = Instrument.MasterInstrument.RoundToTickSize(entryPrice - tradeDir * StopPoints);
+                }
+                // Place the stop on the first fill; a partial fill resizes it.
+                if (!double.IsNaN(currentStop)) SubmitStop(currentStop, execution.Order.Filled);
+            }
+            else if (entryTime != DateTime.MinValue && (action == OrderAction.Sell || action == OrderAction.BuyToCover))
+            {
+                // Any closing fill of the open trade (stop, market exit, session close).
+                exportExitQty += quantity;
+                exportExitValue += price * quantity;
+                exportExitTime = time;
+                exportExitName = execution.Order.Name;
+            }
         }
 
         protected override void OnOrderUpdate(Order order, double limitPrice, double stopPrice, int quantity,
@@ -484,6 +567,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (order.Name == activeSignal
                 && (orderState == OrderState.Filled || orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
                 entryPending = false;
+            if (order.Name == stopName)
+                stopOrder = Order.IsTerminalState(orderState) ? null : order;
             // A market exit that was not filled may be tried again.
             if ((order.Name == "TimeExit" ||order.Name == "T1StopExit" || order.Name == "TrailExit")
                 && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
@@ -493,7 +578,156 @@ namespace NinjaTrader.NinjaScript.Strategies
         // Whatever closed the position (stop, market exit, session close), start clean.
         protected override void OnPositionUpdate(Position position, double averagePrice, int quantity, MarketPosition marketPosition)
         {
-            if (marketPosition == MarketPosition.Flat) ResetTrade();
+            if (marketPosition == MarketPosition.Flat) { CancelStop(); ExportTrade(); ResetTrade(); }
+        }
+
+        // ---- Research export -------------------------------------------------------
+
+        private void ExportOpen()
+        {
+            ExportSafe(() =>
+            {
+                string root = string.IsNullOrWhiteSpace(ExportFolder)
+                    ? Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "Research") : ExportFolder;
+                string folder = Path.Combine(root, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture)
+                    + "_Dornell_Trend_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                Directory.CreateDirectory(folder);
+                exportRunFolder = folder;
+                exportTradeCount = 0;
+                exportTrades = ExportFile(folder, "Trades",
+                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,t1_hit,t2_hit,contracts");
+                exportPaths = ExportFile(folder, "TradePaths",
+                    "trade_id,time,bar,open,high,low,close,close_points,bar_best_points,bar_worst_points,mfe_points,mae_points,stop_price,t1_hit,t2_hit");
+                using (StreamWriter parameters = ExportFile(folder, "Parameters", "parameter,value"))
+                {
+                    foreach (PropertyInfo prop in GetType().GetProperties())
+                        if (Attribute.IsDefined(prop, typeof(NinjaScriptPropertyAttribute)))
+                            ExportRow(parameters, prop.Name, prop.GetValue(this, null));
+                    ExportRow(parameters, "CodeVersion", CodeVersion);
+                    ExportRow(parameters, "Instrument", Instrument.FullName);
+                    ExportRow(parameters, "ChartBars", BarsPeriod.ToString());
+                    ExportRow(parameters, "PointValue", Instrument.MasterInstrument.PointValue);
+                    ExportRow(parameters, "TickSize", TickSize);
+                }
+                Print(Name + ": research export to " + folder);
+            });
+        }
+
+        private static StreamWriter ExportFile(string folder, string name, string header)
+        {
+            var writer = new StreamWriter(Path.Combine(folder, name + ".csv"), false, new UTF8Encoding(false), 65536);
+            writer.WriteLine(header);
+            return writer;
+        }
+
+        // One row per 1m bar close while in a trade. Bar 1 is the bar the entry filled on
+        // (at its open). The bar on which the position is closed has no row; its exit fill
+        // is the last point of the trade in Trades.csv.
+        private void ExportPathRow()
+        {
+            if (exportPaths == null || Position.MarketPosition == MarketPosition.Flat
+                || entryTime == DateTime.MinValue || exportEntryQty <= 0) return;
+            ExportSafe(() =>
+            {
+                double entry = exportEntryValue / exportEntryQty;
+                int b = MinuteSeries, dir = tradeDir;
+                double best = dir > 0 ? Highs[b][0] - entry : entry - Lows[b][0];
+                double worst = dir > 0 ? Lows[b][0] - entry : entry - Highs[b][0];
+                exportBars++;
+                exportMfe = Math.Max(exportMfe, best);
+                exportMae = Math.Min(exportMae, worst);
+                ExportRow(exportPaths, tradeNumber, Times[b][0], exportBars, Opens[b][0], Highs[b][0], Lows[b][0], Closes[b][0],
+                    dir * (Closes[b][0] - entry), best, worst, exportMfe, exportMae, currentStop, t1Hit, t2Hit);
+            });
+        }
+
+        private void ExportTrade()
+        {
+            if (exportTrades == null || entryTime == DateTime.MinValue || exportEntryQty <= 0 || exportExitQty <= 0) return;
+            ExportSafe(() =>
+            {
+                double entry = exportEntryValue / exportEntryQty, exit = exportExitValue / exportExitQty;
+                double points = tradeDir * (exit - entry);
+                string reason = exportExitName == stopName ? (t2Hit ? "Trailing stop" : t1Hit ? "T1 stop" : "Stop loss") : exportExitName;
+                ExportRow(exportTrades, tradeNumber, activeSignal, activeIsTrend ? "Trend" : "MACD", tradeDir,
+                    entryTime, entry, exportExitTime, exit, reason, points,
+                    points * exportEntryQty * Instrument.MasterInstrument.PointValue,
+                    Math.Max(exportMfe, points), Math.Min(exportMae, points),
+                    (exportExitTime - entryTime).TotalMinutes, exportBars, t1Hit, t2Hit, (int)exportEntryQty);
+                exportTradeCount++;
+            });
+        }
+
+        private static void ExportRow(StreamWriter writer, params object[] values)
+        {
+            var line = new StringBuilder();
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (i > 0) line.Append(',');
+                line.Append(ExportCell(values[i]));
+            }
+            writer.WriteLine(line.ToString());
+        }
+
+        private static string ExportCell(object value)
+        {
+            if (value == null) return "";
+            if (value is double)
+            {
+                double d = (double)value;
+                return double.IsNaN(d) || double.IsInfinity(d) ? "" : d.ToString("0.######", CultureInfo.InvariantCulture);
+            }
+            if (value is DateTime) return ((DateTime)value).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            string text = Convert.ToString(value, CultureInfo.InvariantCulture);
+            return text.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0 ? "\"" + text.Replace("\"", "\"\"") + "\"" : text;
+        }
+
+        // An export error never stops the strategy; the export just ends.
+        private void ExportSafe(Action action)
+        {
+            try { action(); }
+            catch (Exception ex) { Print(Name + ": research export stopped: " + ex.Message); ExportClose(); }
+        }
+
+        // Starts the Python chart script on this run's export (once, after the files are
+        // closed). It runs in the background; its messages go to the Output window.
+        private void RunTradeChart()
+        {
+            string folder = exportRunFolder;
+            exportRunFolder = null;
+            if (!RunPythonChart || folder == null || exportTradeCount == 0) return;
+            try
+            {
+                if (!File.Exists(PythonExe) || !File.Exists(PythonScript))
+                {
+                    Print(Name + ": trade-path chart skipped, Python or the script was not found: " + PythonExe + " / " + PythonScript);
+                    return;
+                }
+                var info = new System.Diagnostics.ProcessStartInfo(PythonExe,
+                    "\"" + PythonScript + "\" \"" + folder + "\" --open " + (PythonArgs ?? string.Empty))
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                var process = new System.Diagnostics.Process { StartInfo = info };
+                string name = Name;
+                process.OutputDataReceived += (sender, e) => { if (!string.IsNullOrEmpty(e.Data)) Print(name + " chart: " + e.Data); };
+                process.ErrorDataReceived += (sender, e) => { if (!string.IsNullOrEmpty(e.Data)) Print(name + " chart: " + e.Data); };
+                process.Start();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                Print(Name + ": making trade-path chart for " + folder);
+            }
+            catch (Exception ex) { Print(Name + ": trade-path chart failed: " + ex.Message); }
+        }
+
+        private void ExportClose()
+        {
+            foreach (StreamWriter writer in new[] { exportPaths, exportTrades })
+                if (writer != null) { try { writer.Dispose(); } catch { } }
+            exportPaths = exportTrades = null;
         }
 
         // True on the bar a trend ended and the LockoutBars bars after it (0 = off).
@@ -618,224 +852,248 @@ namespace NinjaTrader.NinjaScript.Strategies
         #region Properties
         [NinjaScriptProperty]
         [Range(2, 500)]
-        [Display(Name = "SMA period (5m bars)", GroupName = "01 - Slope measurement", Order = 0)]
+        [Display(Name = "SMA period (5m bars)", GroupName = "08 - Trend: slope", Order = 0)]
         public int SMAPeriod { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 200)]
-        [Display(Name = "Slope lookback k (bars)", GroupName = "01 - Slope measurement", Order = 1)]
+        [Display(Name = "Slope lookback k (bars)", GroupName = "08 - Trend: slope", Order = 1)]
         public int SlopeLookback { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "ATR period (5m bars)", GroupName = "01 - Slope measurement", Order = 2)]
+        [Display(Name = "ATR period (5m bars)", GroupName = "08 - Trend: slope", Order = 2)]
         public int ATRPeriod { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 10.0)]
-        [Display(Name = "Start: minimum slope (ATR per bar)", GroupName = "02 - Trend start", Order = 0)]
+        [Display(Name = "Start: minimum slope (ATR per bar)", GroupName = "09 - Trend: start", Order = 0)]
         public double StartThreshold { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 100)]
-        [Display(Name = "Start: bars to confirm", GroupName = "02 - Trend start", Order = 1)]
+        [Display(Name = "Start: bars to confirm", GroupName = "09 - Trend: start", Order = 1)]
         public int ConfirmBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 200)]
-        [Display(Name = "Start: minimum SMA bars in trend direction (of k; 0 = off)", GroupName = "02 - Trend start", Order = 2)]
+        [Display(Name = "Start: minimum SMA bars in trend direction (of k; 0 = off)", GroupName = "09 - Trend: start", Order = 2)]
         public int MinConsistentBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 500)]
-        [Display(Name = "Turning point search (bars back)", GroupName = "02 - Trend start", Order = 4)]
+        [Display(Name = "Segment line: turning point search (bars back)", GroupName = "12 - Chart", Order = 4)]
         public int PivotLookback { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Start: signal bar green (up) / red (down)", GroupName = "02 - Trend start", Order = 3)]
+        [Display(Name = "Start: signal bar green (up) / red (down)", GroupName = "09 - Trend: start", Order = 3)]
         public bool RequireCandleColour { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 100)]
-        [Display(Name = "End: price move lookback N (bars)", GroupName = "03 - Trend end", Order = 0)]
+        [Display(Name = "End: price move lookback N (bars)", GroupName = "10 - Trend: end", Order = 0)]
         public int FallBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "End: price move against trend (x ATR)", GroupName = "03 - Trend end", Order = 1)]
+        [Display(Name = "End: price move against trend (x ATR)", GroupName = "10 - Trend: end", Order = 1)]
         public double FallATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(-10.0, 10.0)]
-        [Display(Name = "End (backup): slope below (ATR per bar)", GroupName = "03 - Trend end", Order = 2)]
+        [Display(Name = "End (backup): slope below (ATR per bar)", GroupName = "10 - Trend: end", Order = 2)]
         public double EndThreshold { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 100)]
-        [Display(Name = "End: bars to confirm", GroupName = "03 - Trend end", Order = 3)]
+        [Display(Name = "End: bars to confirm", GroupName = "10 - Trend: end", Order = 3)]
         public int EndConfirmBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 500)]
-        [Display(Name = "Lockout after trend end (bars; 0 = off)", GroupName = "03 - Trend end", Order = 4)]
+        [Display(Name = "Lockout after trend end (bars; 0 = off)", GroupName = "10 - Trend: end", Order = 4)]
         public int LockoutBars { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show trend shading", GroupName = "04 - Chart", Order = 0)]
+        [Display(Name = "Show trend shading", GroupName = "12 - Chart", Order = 0)]
         public bool ShowShading { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 100)]
-        [Display(Name = "Shading opacity (%)", GroupName = "04 - Chart", Order = 1)]
+        [Display(Name = "Shading opacity (%)", GroupName = "12 - Chart", Order = 1)]
         public int ShadingOpacity { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show trend segments", GroupName = "04 - Chart", Order = 2)]
+        [Display(Name = "Show trend segments", GroupName = "12 - Chart", Order = 2)]
         public bool ShowSegments { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show segment labels", GroupName = "04 - Chart", Order = 3)]
+        [Display(Name = "Show segment labels", GroupName = "12 - Chart", Order = 3)]
         public bool ShowLabels { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show info box", GroupName = "04 - Chart", Order = 4)]
+        [Display(Name = "Show info box", GroupName = "12 - Chart", Order = 5)]
         public bool ShowInfo { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show 5m SMA", GroupName = "05 - Timeframe SMAs", Order = 0)]
+        [Display(Name = "Show 5m SMA", GroupName = "12 - Chart", Order = 7)]
         public bool ShowSMA5m { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "5m SMA period", GroupName = "05 - Timeframe SMAs", Order = 1)]
+        [Display(Name = "5m SMA period", GroupName = "11 - Timeframe SMAs", Order = 0)]
         public int SMA5mPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show 15m SMA", GroupName = "05 - Timeframe SMAs", Order = 2)]
+        [Display(Name = "Show 15m SMA", GroupName = "12 - Chart", Order = 8)]
         public bool ShowSMA15m { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "15m SMA period", GroupName = "05 - Timeframe SMAs", Order = 3)]
+        [Display(Name = "15m SMA period", GroupName = "11 - Timeframe SMAs", Order = 1)]
         public int SMA15mPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show 1h SMA", GroupName = "05 - Timeframe SMAs", Order = 4)]
+        [Display(Name = "Show 1h SMA", GroupName = "12 - Chart", Order = 9)]
         public bool ShowSMA1h { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "1h SMA period", GroupName = "05 - Timeframe SMAs", Order = 5)]
+        [Display(Name = "1h SMA period", GroupName = "11 - Timeframe SMAs", Order = 2)]
         public int SMA1hPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show 4h SMA", GroupName = "05 - Timeframe SMAs", Order = 6)]
+        [Display(Name = "Show 4h SMA", GroupName = "12 - Chart", Order = 10)]
         public bool ShowSMA4h { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "4h SMA period", GroupName = "05 - Timeframe SMAs", Order = 7)]
+        [Display(Name = "4h SMA period", GroupName = "11 - Timeframe SMAs", Order = 3)]
         public int SMA4hPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Enable MACD entries", GroupName = "06 - MACD entry (15m)", Order = 0)]
+        [Display(Name = "MACD entries (15m histogram zero cross)", GroupName = "01 - Strategies", Order = 1)]
         public bool EnableMACDEntries { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "MACD fast", GroupName = "06 - MACD entry (15m)", Order = 1)]
+        [Display(Name = "MACD fast", GroupName = "03 - MACD entry (15m)", Order = 0)]
         public int MACDFast { get; set; }
 
         [NinjaScriptProperty]
         [Range(2, 500)]
-        [Display(Name = "MACD slow", GroupName = "06 - MACD entry (15m)", Order = 2)]
+        [Display(Name = "MACD slow", GroupName = "03 - MACD entry (15m)", Order = 1)]
         public int MACDSlow { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "MACD signal", GroupName = "06 - MACD entry (15m)", Order = 3)]
+        [Display(Name = "MACD signal", GroupName = "03 - MACD entry (15m)", Order = 2)]
         public int MACDSmooth { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "Contracts", GroupName = "06 - MACD entry (15m)", Order = 4)]
+        [Display(Name = "Contracts", GroupName = "01 - Strategies", Order = 2)]
         public int Contracts { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Only enter during a trend", GroupName = "07 - MACD entry filters", Order = 0)]
+        [Display(Name = "Filter: only enter during a trend", GroupName = "03 - MACD entry (15m)", Order = 3)]
         public bool OnlyInTrend { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Only enter in the trend's direction", GroupName = "07 - MACD entry filters", Order = 1)]
+        [Display(Name = "Filter: only enter in the trend's direction", GroupName = "03 - MACD entry (15m)", Order = 4)]
         public bool AgreeWithTrend { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "15m SMA above (long) / below (short) 1h and 4h SMAs", GroupName = "07 - MACD entry filters", Order = 2)]
+        [Display(Name = "Filter: 15m SMA above (long) / below (short) 1h and 4h SMAs", GroupName = "03 - MACD entry (15m)", Order = 5)]
         public bool RequireSMAStack { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show rejected signals", GroupName = "07 - MACD entry filters", Order = 3)]
+        [Display(Name = "Show rejected MACD signals", GroupName = "12 - Chart", Order = 6)]
         public bool ShowRejected { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Enable stop loss", GroupName = "09 - Stop loss", Order = 0)]
+        [Display(Name = "Enable stop loss", GroupName = "04 - Stop loss", Order = 0)]
         public bool EnableStopLoss { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.25, 1000.0)]
-        [Display(Name = "Stop loss (points from entry)", GroupName = "09 - Stop loss", Order = 1)]
+        [Display(Name = "Stop loss (points from entry)", GroupName = "04 - Stop loss", Order = 1)]
         public double StopPoints { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Enable target 1 (move stop)", GroupName = "10 - Target 1", Order = 0)]
+        [Display(Name = "Enable target 1 (move stop)", GroupName = "05 - Target 1", Order = 0)]
         public bool EnableTarget1 { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.25, 1000.0)]
-        [Display(Name = "Target 1 (points in profit)", GroupName = "10 - Target 1", Order = 1)]
+        [Display(Name = "Target 1 (points in profit)", GroupName = "05 - Target 1", Order = 1)]
         public double Target1Points { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 1000.0)]
-        [Display(Name = "New stop: points below target 1", GroupName = "10 - Target 1", Order = 2)]
+        [Display(Name = "New stop: points below target 1", GroupName = "05 - Target 1", Order = 2)]
         public double Target1StopBelow { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Enable target 2 (start trailing)", GroupName = "11 - Target 2 trailing stop", Order = 0)]
+        [Display(Name = "Enable target 2 (start trailing)", GroupName = "06 - Target 2 trailing stop", Order = 0)]
         public bool EnableTarget2 { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.25, 1000.0)]
-        [Display(Name = "Target 2 (points in profit)", GroupName = "11 - Target 2 trailing stop", Order = 1)]
+        [Display(Name = "Target 2 (points in profit)", GroupName = "06 - Target 2 trailing stop", Order = 1)]
         public double Target2Points { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.1, 100.0)]
-        [Display(Name = "Trailing distance (x ATR 5m)", GroupName = "11 - Target 2 trailing stop", Order = 2)]
+        [Display(Name = "Trailing distance (x ATR 5m)", GroupName = "06 - Target 2 trailing stop", Order = 2)]
         public double TrailATR { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Enable time exit", GroupName = "08 - Time exit", Order = 0)]
+        [Display(Name = "Enable time exit", GroupName = "07 - Time exit", Order = 0)]
         public bool EnableTimeExit { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 10000)]
-        [Display(Name = "After (minutes from entry)", GroupName = "08 - Time exit", Order = 1)]
+        [Display(Name = "After (minutes from entry)", GroupName = "07 - Time exit", Order = 1)]
         public int TimeExitMinutes { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.25, 1000.0)]
-        [Display(Name = "Exit if best move has not reached (points)", GroupName = "08 - Time exit", Order = 2)]
+        [Display(Name = "Exit if best move has not reached (points)", GroupName = "07 - Time exit", Order = 2)]
         public double TimeExitMinPoints { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Enable trend entries", GroupName = "12 - Trend entry", Order = 0)]
+        [Display(Name = "Trend entries", GroupName = "01 - Strategies", Order = 0)]
         public bool EnableTrendEntries { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 500)]
-        [Display(Name = "Enter after trend active for (5m bars; 0 = at start)", GroupName = "12 - Trend entry", Order = 1)]
+        [Display(Name = "Enter after trend active for (5m bars; 0 = at start)", GroupName = "02 - Trend entry", Order = 0)]
         public int TrendEntryDelayBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Export trades and trade paths (CSV)", GroupName = "13 - Research export", Order = 0)]
+        public bool EnableExport { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Export folder (empty = Documents\\NinjaTrader 8\\Research)", GroupName = "13 - Research export", Order = 1)]
+        public string ExportFolder { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Make trade-path chart when done (runs Python)", GroupName = "13 - Research export", Order = 2)]
+        public bool RunPythonChart { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Python (python.exe)", GroupName = "13 - Research export", Order = 3)]
+        public string PythonExe { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Chart script (Dornell_Trade_Paths.py)", GroupName = "13 - Research export", Order = 4)]
+        public string PythonScript { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Chart options (e.g. --max-minutes 180 --type Trend)", GroupName = "13 - Research export", Order = 5)]
+        public string PythonArgs { get; set; }
         #endregion
     }
 }
