@@ -100,6 +100,12 @@ namespace NinjaTrader.NinjaScript.Strategies
         private int exportBars;
         private double exportEntryQty, exportEntryValue, exportExitQty, exportExitValue;
         private double exportMfe, exportMae;
+        private double exportEntryAtr = double.NaN;   // chart-bar ATR when the entry filled (for ATR-scaled MAE/MFE)
+        // Market conditions when the entry was decided (known at that moment; exported per trade).
+        private SMA atrAverage;                         // 100-bar average of the chart ATR
+        private double ctxSlopeAtr, ctxSmaDistAtr, ctxAtrRatio, ctxTrendAge;
+        private int ctxTrendState;
+        private bool ctxStack;
         private DateTime exportExitTime;
         private string exportExitName;
         private string exportRunFolder;     // this run's export folder (for the Python chart)
@@ -219,6 +225,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                 sma = SMA(SMAPeriod);
                 atr = ATR(ATRPeriod);
+                atrAverage = SMA(atr, 100);
                 tfSma = new SMA[] { SMA(BarsArray[0], SMA5mPeriod), SMA(BarsArray[1], SMA15mPeriod),
                     SMA(BarsArray[2], SMA1hPeriod), SMA(BarsArray[3], SMA4hPeriod) };
                 macd15 = MACD(BarsArray[1], MACDFast, MACDSlow, MACDSmooth);
@@ -411,10 +418,23 @@ namespace NinjaTrader.NinjaScript.Strategies
             tradeDir = direction;
             activeSignal = prefix + (direction > 0 ? "Long_" : "Short_") + tradeNumber;
             stopName = "Stop_" + tradeNumber;
+            RecordEntryContext(direction);
             // The initial stop is placed when the entry fills (OnExecutionUpdate).
             Order entry = direction > 0 ? EnterLong(MinuteSeries, Contracts, activeSignal)
                                         : EnterShort(MinuteSeries, Contracts, activeSignal);
             entryPending = entry != null;
+        }
+
+        // Research: conditions at the entry decision, from completed chart bars only.
+        private void RecordEntryContext(int direction)
+        {
+            ctxTrendState = state;
+            ctxSlopeAtr = slopeAtr;
+            ctxTrendAge = state != 0 && segConfirmBar >= 0 ? CurrentBars[0] - segConfirmBar : double.NaN;
+            double a = CurrentBars[0] >= ATRPeriod ? atr[0] : double.NaN;
+            ctxSmaDistAtr = a > 0 && CurrentBars[0] >= SMAPeriod - 1 ? (Closes[0][0] - sma[0]) / a : double.NaN;
+            ctxAtrRatio = a > 0 && CurrentBars[0] >= ATRPeriod + 100 && atrAverage[0] > 0 ? a / atrAverage[0] : double.NaN;
+            ctxStack = SMAStackAgrees(direction);
         }
 
         // 15m SMA above (long) / below (short) both the 1h and 4h SMAs. At :00 the 1h and
@@ -526,6 +546,10 @@ namespace NinjaTrader.NinjaScript.Strategies
             exportBars = 0;
             exportEntryQty = exportEntryValue = exportExitQty = exportExitValue = 0;
             exportMfe = exportMae = 0;
+            exportEntryAtr = double.NaN;
+            ctxSlopeAtr = ctxSmaDistAtr = ctxAtrRatio = ctxTrendAge = double.NaN;
+            ctxTrendState = 0;
+            ctxStack = false;
             exportExitTime = DateTime.MinValue;
             exportExitName = null;
         }
@@ -544,6 +568,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     entryTime = time;
                     entryPrice = bestPrice = price;
+                    exportEntryAtr = atr != null && CurrentBars[0] >= ATRPeriod ? atr[0] : double.NaN;
                     if (EnableStopLoss)
                         currentStop = Instrument.MasterInstrument.RoundToTickSize(entryPrice - tradeDir * StopPoints);
                 }
@@ -595,7 +620,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 exportRunFolder = folder;
                 exportTradeCount = 0;
                 exportTrades = ExportFile(folder, "Trades",
-                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,t1_hit,t2_hit,contracts");
+                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,t1_hit,t2_hit,contracts,atr_entry,slope_atr,trend_state,trend_age_bars,sma_dist_atr,sma_stack,atr_ratio");
                 exportPaths = ExportFile(folder, "TradePaths",
                     "trade_id,time,bar,open,high,low,close,close_points,bar_best_points,bar_worst_points,mfe_points,mae_points,stop_price,t1_hit,t2_hit");
                 using (StreamWriter parameters = ExportFile(folder, "Parameters", "parameter,value"))
@@ -653,7 +678,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     entryTime, entry, exportExitTime, exit, reason, points,
                     points * exportEntryQty * Instrument.MasterInstrument.PointValue,
                     Math.Max(exportMfe, points), Math.Min(exportMae, points),
-                    (exportExitTime - entryTime).TotalMinutes, exportBars, t1Hit, t2Hit, (int)exportEntryQty);
+                    (exportExitTime - entryTime).TotalMinutes, exportBars, t1Hit, t2Hit, (int)exportEntryQty, exportEntryAtr,
+                    ctxSlopeAtr, ctxTrendState, ctxTrendAge, ctxSmaDistAtr, ctxStack, ctxAtrRatio);
                 exportTradeCount++;
             });
         }
