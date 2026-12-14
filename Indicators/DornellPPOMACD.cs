@@ -1,4 +1,4 @@
-#region Using declarations
+﻿#region Using declarations
 using System;
 using System.ComponentModel.DataAnnotations;
 using System.Windows.Media;
@@ -16,12 +16,12 @@ namespace NinjaTrader.NinjaScript.Indicators
     // With AreaInATR on, divided by the ATR over AreaATRPeriod bars instead, in % of that ATR.
     // Shows the momentum signal of DornellMomentumStrategy:
     //   area = sum of the histogram since it last crossed zero. With fade on, n bars after the
-    //   cross a bar counts 0.5^(n / HalfLife), so early bars count most. With deduct on, a bar
+    //   cross a bar counts 0.5^(n / AreaHalfLife), so early bars count most. With deduct on, a bar
     //   whose histogram is smaller than the bar before is subtracted instead of added.
     // The space between the MACD and signal lines is left empty after a cross and is filled green
     // (up) or red (down) from the bar on which the area reaches AreaStart, until a bar closes
-    // more than StopATR x ATR(14) behind the best price since the momentum started (ATR fixed
-    // at the start; 0 = off), the area shrinks below EndBelow (0 = off), the histogram shrinks to
+    // more than EndStopATR x ATR(ATRPeriod) behind the best price since the momentum started (ATR fixed
+    // at the start; 0 = off; with EndStopNATR above 0 instead EndStopNATR % of the close at the start), the area shrinks below EndBelow (0 = off), the histogram shrinks to
     // EndHist % of its largest bar since the cross (0 = off), or at the latest the next cross.
     // The histogram bars turn from grey to the same colours. Dots mark the crosses; the number on each stretch
     // is the largest area it reached (for the newest stretch, so far).
@@ -30,12 +30,13 @@ namespace NinjaTrader.NinjaScript.Indicators
         private MACD macd;
         private ATR atr, areaAtr;
         private Series<double> best;    // best price since the momentum started
-        private Series<double> startAtr;    // ATR when the momentum started
+        private Series<double> stopDist;    // ATR or NATR stop distance, fixed when the momentum started
         private Series<double> net;     // area since the last cross, in the direction of the cross
         private Series<double> area;    // largest net since the last cross; negative after a down cross
         private Series<double> momentum;    // +1 up, -1 down, 0 none
         private Series<double> peak;    // the largest histogram bar since the cross
         private Series<double> age;     // bars since the last cross (0 = the cross bar)
+        private Series<double> ended;   // 1 when this cross's momentum has ended by a rule (not a cross)
 
         protected override void OnStateChange()
         {
@@ -45,15 +46,17 @@ namespace NinjaTrader.NinjaScript.Indicators
                 Description = "MACD in basis points of price; colours the area between the lines once it is large enough to start momentum in DornellMomentumStrategy.";
                 Calculate = Calculate.OnBarClose;
                 IsOverlay = false;
-                Fast = 5; Slow = 36; Smooth = 5;
+                MACDFast = 5; MACDSlow = 36; MACDSmooth = 5;
                 AreaInATR = false;
                 AreaATRPeriod = 460;
                 AreaStart = 12;
-                HalfLife = 4;
-                Deduct = true;
-                StopATR = 1.5;
+                AreaHalfLife = 4;
+                AreaDeduct = true;
+                EndStopATR = 1.5;
+                EndStopNATR = 0;
                 EndBelow = 0;
                 EndHist = 0;
+                ATRPeriod = 14;
                 ShowAreaNumbers = true;
 
                 AddPlot(new Stroke(Brushes.DarkGray, 3), PlotStyle.Bar, "Histogram");
@@ -63,16 +66,17 @@ namespace NinjaTrader.NinjaScript.Indicators
             }
             else if (State == State.DataLoaded)
             {
-                macd = MACD(Close, Fast, Slow, Smooth);
-                atr = ATR(14);
+                macd = MACD(Close, MACDFast, MACDSlow, MACDSmooth);
+                atr = ATR(ATRPeriod);
                 areaAtr = ATR(AreaATRPeriod);
                 best = new Series<double>(this, MaximumBarsLookBack.Infinite);
-                startAtr = new Series<double>(this, MaximumBarsLookBack.Infinite);
+                stopDist = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 net = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 area = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 momentum = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 peak = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 age = new Series<double>(this, MaximumBarsLookBack.Infinite);
+                ended = new Series<double>(this, MaximumBarsLookBack.Infinite);
             }
         }
 
@@ -86,34 +90,38 @@ namespace NinjaTrader.NinjaScript.Indicators
             Values[2][0] = macd.Avg[0] * perPoint;
 
             // Same rule as DornellMomentumStrategy.UpdateArea.
-            int ready = Slow + Smooth;
+            int ready = MACDSlow + MACDSmooth;
             double before = CurrentBar > ready ? Values[0][1] : 0;      // the previous histogram bar
             bool same = before * hist > 0;
             age[0] = same ? age[1] + 1 : 0;
-            double size = Math.Abs(hist) * (HalfLife > 0 ? Math.Pow(0.5, age[0] / HalfLife) : 1);
+            double size = Math.Abs(hist) * (AreaHalfLife > 0 ? Math.Pow(0.5, age[0] / AreaHalfLife) : 1);
             bool shrank = Math.Abs(hist) < Math.Abs(before);
-            net[0] = CurrentBar < ready ? 0 : !same ? size : net[1] + (Deduct && shrank ? -size : size);
+            net[0] = CurrentBar < ready ? 0 : !same ? size : net[1] + (AreaDeduct && shrank ? -size : size);
             double largest = same ? Math.Max(Math.Abs(area[1]), net[0]) : net[0];
             area[0] = hist < 0 ? -largest : largest;
 
             peak[0] = same ? Math.Max(peak[1], Math.Abs(hist)) : Math.Abs(hist);
 
-            // Same rule as DornellMomentumStrategy.UpdateMomentum: momentum once per cross.
+            // Same rule as DornellMomentumStrategy.UpdateMomentum: momentum once per cross; after it
+            // ends by a rule it does not start again until the next cross. The strategy starts
+            // momentum only once ATR(ATRPeriod) has a value.
+            ended[0] = same ? ended[1] : 0;
             bool end = EndBelow > 0 && largest >= EndBelow && net[0] < EndBelow || Math.Abs(hist) <= peak[0] * EndHist / 100;
             if (same && momentum[1] != 0)
             {
                 int dir = (int)momentum[1];
                 best[0] = dir > 0 ? Math.Max(best[1], High[0]) : Math.Min(best[1], Low[0]);
-                startAtr[0] = startAtr[1];
-                if (StopATR > 0 && dir * (Close[0] - best[0]) < -StopATR * startAtr[0]) end = true;
+                stopDist[0] = stopDist[1];
+                if (stopDist[0] > 0 && dir * (Close[0] - best[0]) < -stopDist[0]) end = true;
                 momentum[0] = end ? 0 : dir;
+                if (end) ended[0] = 1;
             }
             else
             {
-                bool over = same && Math.Abs(area[1]) >= AreaStart;     // this cross's momentum has already ended
-                momentum[0] = !over && net[0] >= AreaStart ? (hist < 0 ? -1 : 1) : 0;
+                bool atrReady = CurrentBar >= ATRPeriod && atr[0] > 0 && !double.IsInfinity(atr[0]);
+                momentum[0] = atrReady && ended[0] == 0 && net[0] >= AreaStart ? (hist < 0 ? -1 : 1) : 0;
                 best[0] = hist < 0 ? Low[0] : High[0];
-                startAtr[0] = atr[0];
+                stopDist[0] = EndStopNATR > 0 ? Close[0] * EndStopNATR / 100 : EndStopATR * atr[0];
             }
             PlotBrushes[0][0] = momentum[0] > 0 ? Brushes.LimeGreen : momentum[0] < 0 ? Brushes.Red : Brushes.DarkGray;
         }
@@ -226,60 +234,70 @@ namespace NinjaTrader.NinjaScript.Indicators
         #region Properties
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "MACD fast", GroupName = "Parameters", Order = 0)]
-        public int Fast { get; set; }
+        [Display(Name = "Fast length", GroupName = "01 - MACD", Order = 0)]
+        public int MACDFast { get; set; }
 
         [NinjaScriptProperty]
         [Range(2, 500)]
-        [Display(Name = "MACD slow", GroupName = "Parameters", Order = 1)]
-        public int Slow { get; set; }
+        [Display(Name = "Slow length", GroupName = "01 - MACD", Order = 1)]
+        public int MACDSlow { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "MACD signal", GroupName = "Parameters", Order = 2)]
-        public int Smooth { get; set; }
+        [Display(Name = "Signal length", GroupName = "01 - MACD", Order = 2)]
+        public int MACDSmooth { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.1, 10000.0)]
-        [Display(Name = "Colour when area is at least (bps, or % of ATR)", GroupName = "Parameters", Order = 3)]
-        public double AreaStart { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 1000.0)]
-        [Display(Name = "Fade: bars after the cross until a bar counts half (0 = off)", GroupName = "Parameters", Order = 7)]
-        public double HalfLife { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Deduct bars where the histogram shrinks", GroupName = "Parameters", Order = 8)]
-        public bool Deduct { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, double.MaxValue)]
-        [Display(Name = "End: area shrinks below (bps, or % of ATR; 0 = off)", GroupName = "Parameters", Order = 5)]
-        public double EndBelow { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 100.0)]
-        [Display(Name = "End: ATR stop, x ATR at the start behind the best price (0 = off)", GroupName = "Parameters", Order = 4)]
-        public double StopATR { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 100.0)]
-        [Display(Name = "End: histogram shrinks to this much of its largest bar (%; 0 = off)", GroupName = "Parameters", Order = 6)]
-        public double EndHist { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Show area numbers", GroupName = "Parameters", Order = 9)]
-        public bool ShowAreaNumbers { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Measure the area in % of ATR (off = bps of price)", GroupName = "Parameters", Order = 10)]
+        [Display(Name = "Measure the area in % of ATR (off = bps of price)", GroupName = "02 - Momentum start", Order = 0)]
         public bool AreaInATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 10000)]
-        [Display(Name = "ATR length for that (chart bars)", GroupName = "Parameters", Order = 11)]
+        [Display(Name = "ATR length for that (chart bars)", GroupName = "02 - Momentum start", Order = 1)]
         public int AreaATRPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 10000.0)]
+        [Display(Name = "Start when the area reaches (bps, or % of ATR)", GroupName = "02 - Momentum start", Order = 2)]
+        public double AreaStart { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 1000.0)]
+        [Display(Name = "Fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 3)]
+        public double AreaHalfLife { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Deduct bars where the histogram shrinks", GroupName = "02 - Momentum start", Order = 4)]
+        public bool AreaDeduct { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "ATR stop: x ATR behind the best price (0 = off)", GroupName = "03 - Momentum end", Order = 0)]
+        public double EndStopATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10.0)]
+        [Display(Name = "NATR stop: % of price behind the best price (0 = use the ATR stop)", Description = "When above 0 it replaces the ATR stop: a bar closing more than this % of the price at the start behind the best price ends the momentum. 0.3 = 21 points at 7000, 13.5 points at 4500.", GroupName = "03 - Momentum end", Order = 1)]
+        public double EndStopNATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 500)]
+        [Display(Name = "ATR length (chart bars)", GroupName = "03 - Momentum end", Order = 2)]
+        public int ATRPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, double.MaxValue)]
+        [Display(Name = "Area shrinks below (bps, or % of ATR; 0 = off)", GroupName = "03 - Momentum end", Order = 3)]
+        public double EndBelow { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Histogram shrinks to % of its largest bar (0 = off)", GroupName = "03 - Momentum end", Order = 4)]
+        public double EndHist { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Show area numbers", GroupName = "04 - Chart", Order = 0)]
+        public bool ShowAreaNumbers { get; set; }
         #endregion
     }
 }

@@ -1,0 +1,1485 @@
+"""
+Dornell Momentum research dashboard.
+
+Reads every strategy export run (folders with Trades.csv + TradePaths.csv +
+Parameters.csv) under the research folder and writes one self-contained page,
+dashboard.html, in that folder. Open it in any browser; no server or internet
+needed.
+
+Tabs, for the selected run (compared with another run where it makes sense):
+    Overview     headline numbers with the change against the comparison run, the
+                 equity curve of both runs, the settings that differ, points by exit
+                 reason, longs vs shorts;
+    MAE / MFE    best open profit (MFE) and worst open loss (MAE) against the final
+                 result per trade, the share of trades reaching each profit level and
+                 the share of winners that first went X points against you;
+    Trade paths  every trade's open P&L minute by minute, drawn in the page from
+                 <run>/paths.js (written here); type the minutes to show, press Update;
+    Conditions   results by the market conditions at entry (MACD area, bars since the
+                 cross, SMA distance, 1h/4h agreement, volatility, time of day, weekday), optionally per half;
+    All runs     every run with the settings it changed from the run before;
+    Monte Carlo  resampled or reshuffled trade sequences: chance of a loss, range of
+                 equity curves, distributions of the final result and the drawdown;
+    Trades       the trade list.
+Filters for entry type (Area / Cross; Trend / MACD in older runs) and side (long / short) apply to every number.
+
+Dornell_Trade_Paths.py rebuilds the dashboard after each chart, so after a backtest
+with "Make trade-path chart when done" on, the dashboard is already up to date.
+
+Usage:
+    python Dornell_Dashboard.py            build (and print the path)
+    python Dornell_Dashboard.py --open     build and open in the browser
+    python Dornell_Dashboard.py <research folder>
+"""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+
+RESEARCH_DIR = Path(r"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\ResearchStatistics")
+
+# Settings that only change drawing or the export itself; left out of "what changed".
+IGNORED_PARAMS = {
+    "ShowShading", "ShadingOpacity", "ShowSegments", "ShowLabels", "ShowInfo", "ShowRejected",
+    "ShowSMA5m", "ShowSMA15m", "ShowSMA1h", "ShowSMA4h", "PivotLookback",
+    "EnableExport", "ExportFolder", "RunPythonChart", "PythonExe", "PythonScript", "PythonArgs",
+}
+
+TRADE_COLUMNS = ["id", "dir", "type", "entry", "exit", "pts", "reason", "mfe", "mae", "min", "atr",
+                 "area", "crossage", "smadist", "stack", "atrr", "slope", "bbw", "er", "f1pts", "f1rel", "f1natr", "bbchg"]
+# Entry conditions (Conditions tab): CSV column -> rounding. Older exports lack them (sent as null).
+CONTEXT_COLUMNS = [("area_bps", 2), ("bars_since_cross", 0),
+                   ("sma_dist_atr", 4), ("sma_stack", 0), ("atr_ratio", 4), ("sma_slope_pts", 4), ("bb_width_pts", 2), ("efficiency_ratio", 3), ("atr_f1_points", 2), ("atr_f1_rel", 3), ("atr_f1_natr", 4), ("bb_width_change_pct", 1)]
+
+
+def context_value(value, digits):
+    if isinstance(value, str):
+        value = {"true": 1, "false": 0}.get(value.strip().lower(), value)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    return int(round(v)) if digits == 0 else round(v, digits)
+
+
+def read_params(folder: Path) -> dict:
+    file = folder / "Parameters.csv"
+    if not file.exists():
+        return {}
+    df = pd.read_csv(file, dtype=str, keep_default_na=False)
+    return dict(zip(df["parameter"], df["value"]))
+
+
+def run_time(folder: Path) -> datetime:
+    try:
+        return datetime.strptime(folder.name[:15], "%Y%m%d_%H%M%S")
+    except ValueError:
+        return datetime.fromtimestamp((folder / "Trades.csv").stat().st_mtime)
+
+
+def write_paths_js(folder: Path) -> None:
+    """Writes <run>/paths.js with each trade's 1m close P&L, for the Trade paths tab."""
+    src, out = folder / "TradePaths.csv", folder / "paths.js"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return
+    p = pd.read_csv(src, usecols=["trade_id", "bar", "close_points"])
+    paths = {int(k): [round(float(v), 2) for v in g.sort_values("bar")["close_points"]] for k, g in p.groupby("trade_id")}
+    out.write_text("window.PATHS=window.PATHS||{};PATHS[" + json.dumps(folder.name) + "]="
+                   + json.dumps(paths, separators=(",", ":")) + ";", encoding="utf-8")
+
+
+def load_runs(root: Path) -> list:
+    runs = []
+    for file in root.glob("*/TradePaths.csv"):
+        folder = file.parent
+        if not (folder / "Trades.csv").exists():
+            continue
+        try:
+            t = pd.read_csv(folder / "Trades.csv")
+        except (pd.errors.EmptyDataError, pd.errors.ParserError):
+            continue
+        if t.empty:
+            continue
+        has_atr = "atr_entry" in t.columns
+        rows = []
+        for r in t.itertuples():
+            atr = float(r.atr_entry) if has_atr and pd.notna(r.atr_entry) and float(r.atr_entry) > 0 else None
+            rows.append([
+                int(r.trade_id), int(r.direction), str(r.entry_type),
+                str(r.entry_time), str(r.exit_time), round(float(r.points), 4),
+                str(r.exit_reason), round(float(r.mfe_points), 4), round(float(r.mae_points), 4),
+                round(float(r.minutes), 1), round(atr, 4) if atr else None,
+            ] + [context_value(getattr(r, col), d) if col in t.columns else None for col, d in CONTEXT_COLUMNS])
+        params = read_params(folder)
+        try:
+            write_paths_js(folder)
+        except (OSError, ValueError, KeyError) as ex:
+            print(f"paths.js not written for {folder.name}: {ex}")
+        runs.append({
+            "id": folder.name,
+            "time": run_time(folder).strftime("%Y-%m-%d %H:%M"),
+            "instrument": params.get("Instrument", ""),
+            "chart": params.get("ChartBars", ""),
+            "params": {k: v for k, v in params.items() if k not in IGNORED_PARAMS},
+            "png": f"{folder.name}/trade_paths.png" if (folder / "trade_paths.png").exists() else None,
+            "trades": rows,
+        })
+    runs.sort(key=lambda r: r["id"])
+    return runs
+
+
+def build(root: Path) -> Path:
+    runs = load_runs(root)
+    if not runs:
+        sys.exit(f"No strategy runs found under {root}")
+    data = {
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "columns": TRADE_COLUMNS,
+        "runs": runs,
+    }
+    payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    html = TEMPLATE.replace("__DATA__", payload)
+    out = root / "dashboard.html"
+    out.write_text(html, encoding="utf-8")
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("root", nargs="?", help="research folder (default: ResearchStatistics)")
+    parser.add_argument("--open", action="store_true", help="open the dashboard in the browser")
+    args = parser.parse_args()
+    out = build(Path(args.root) if args.root else RESEARCH_DIR)
+    print(f"Dashboard: {out}")
+    if args.open:
+        os.startfile(out)
+
+
+TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dornell Momentum research dashboard</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11,11,11,0.10);
+  --s1: #257de0; --s2: #f47230;
+  --pos: #257de0; --neg: #ec4647; --flat: #a3a3a3;
+  --up: #006c10; --down: #dc3c3d; --select: rgba(37,125,224,0.10);
+  --band-outer: #cce3fd; --band-inner: #84b9f3;
+}
+@media (prefers-color-scheme: dark) {
+  .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+    --s1: #338ced; --s2: #e76624;
+    --pos: #338ced; --neg: #eb6263; --flat: #7a7a7a;
+    --up: #53c556; --down: #eb6263; --select: rgba(51,140,237,0.16);
+    --band-outer: #0e3d7e; --band-inner: #1b64be;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--ink); min-height: 100vh;
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 20px 24px 48px; }
+h1 { font-size: 20px; margin: 0 0 2px; font-weight: 600; }
+h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+.explain { color: var(--ink-2); font-size: 12px; margin: 0 0 10px; }
+.sub { color: var(--ink-2); font-size: 12px; font-weight: 400; }
+.filters { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; margin: 16px 0 14px; }
+.filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-2); }
+input[type=number] { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--ring);
+  border-radius: 6px; padding: 6px 8px; width: 140px; }
+.btn { font: inherit; font-weight: 600; color: #ffffff; background: var(--s1); border: 0; border-radius: 6px;
+  padding: 7px 14px; cursor: pointer; }
+.btn:hover { filter: brightness(1.08); } .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+a { color: var(--s1); }
+.filters label.check { flex-direction: row; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); padding-bottom: 7px; cursor: pointer; }
+.check input { width: 16px; height: 16px; margin: 0; accent-color: var(--s1); }
+.placeholder { border: 1px dashed var(--axis); border-radius: 8px; display: flex; align-items: center; justify-content: center;
+  text-align: center; color: var(--ink-2); font-size: 13px; padding: 24px; }
+select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--ring);
+  border-radius: 6px; padding: 6px 8px; min-width: 120px; max-width: 520px; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--grid); margin: 0 0 16px; flex-wrap: wrap; }
+.tabs button { font: inherit; font-size: 13px; color: var(--ink-2); background: none; border: 0;
+  padding: 8px 14px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--s1); }
+.tabs button:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; border-radius: 4px; }
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
+.card { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 16px; min-width: 0; }
+.span-12 { grid-column: span 12; } .span-8 { grid-column: span 8; } .span-4 { grid-column: span 4; }
+.span-6 { grid-column: span 6; }
+@media (max-width: 1100px) { .span-8, .span-4, .span-6 { grid-column: span 12; } }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
+.tile .label { font-size: 12px; color: var(--ink-2); }
+.tile .value { font-size: 26px; font-weight: 600; margin-top: 2px; }
+.tile .delta { font-size: 12px; margin-top: 2px; color: var(--ink-2); }
+.delta .up { color: var(--up); font-weight: 600; } .delta .down { color: var(--down); font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--ink-2); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: var(--surface); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr.run { cursor: pointer; } tr.run:hover { background: var(--select); }
+tr.run.selected { background: var(--select); box-shadow: inset 3px 0 0 var(--s1); }
+tr.run.compared { box-shadow: inset 3px 0 0 var(--s2); }
+.changes { color: var(--ink-2); font-size: 12px; }
+.legend { display: flex; gap: 16px; font-size: 12px; color: var(--ink-2); margin: 0 0 8px; flex-wrap: wrap; }
+.legend span::before { content: ""; display: inline-block; width: 14px; height: 2px; margin-right: 6px;
+  vertical-align: middle; background: var(--c); border-radius: 1px; }
+.legend.dots span::before { width: 8px; height: 8px; border-radius: 50%; }
+svg { display: block; }
+svg text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg text.ref { font-size: 10px; }
+.tooltip { position: fixed; pointer-events: none; z-index: 10; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--ring); border-radius: 8px; padding: 8px 10px; font-size: 12px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); display: none; min-width: 150px; }
+.tooltip .t-head { color: var(--ink-2); margin-bottom: 4px; }
+.tooltip .t-row { display: flex; align-items: center; gap: 8px; }
+.tooltip .t-row b { font-variant-numeric: tabular-nums; }
+.tooltip .key { width: 12px; height: 2px; border-radius: 1px; }
+.bars { display: grid; grid-template-columns: max-content 1fr max-content; gap: 6px 10px; align-items: center; }
+.bars .name { font-size: 12px; white-space: nowrap; }
+.bars .name small { color: var(--ink-2); }
+.bars .track { position: relative; height: 18px; }
+.bars .zero { position: absolute; top: -3px; bottom: -3px; width: 1px; background: var(--axis); }
+.bars .bar { position: absolute; top: 2px; height: 14px; border-radius: 4px; outline: none; }
+.bars .bar:hover, .bars .bar:focus { filter: brightness(1.12); box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--ink-2); }
+.bars .val { font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.png img { width: 100%; height: auto; border-radius: 6px; display: block; }
+.empty { color: var(--ink-2); font-size: 13px; }
+.scroll { max-height: 640px; overflow: auto; }
+.cond th, .cond td { padding: 5px 6px; }
+.cond th { position: static; }
+.cond th.grp { text-align: center; color: var(--ink); font-weight: 600; border-bottom: 1px solid var(--axis); }
+.cond td.first, .cond th.first { border-left: 1px solid var(--grid); }
+.cond td.few { opacity: 0.45; }
+.cond tr:hover td { background: var(--select); }
+.avgcell { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.mini { position: relative; width: 64px; height: 12px; flex: none; }
+.mini .zero { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--axis); }
+.mini .bar { position: absolute; top: 1px; height: 10px; }
+.gap-yes { color: var(--up); font-weight: 600; } .gap-no { color: var(--down); font-weight: 600; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>Dornell Momentum research dashboard</h1>
+  <div class="sub" id="generated"></div>
+
+  <div class="filters">
+    <label>Run <select id="runSel"></select></label>
+    <label>Compare with <select id="cmpSel"></select></label>
+    <label>Entry type <select id="typeSel"><option value="">All</option></select></label>
+    <label>Side <select id="sideSel"><option value="">Both</option><option value="1">Longs</option><option value="-1">Shorts</option></select></label>
+  </div>
+
+  <div class="tabs" role="tablist" id="tabs">
+    <button role="tab" data-tab="overview">Overview</button>
+    <button role="tab" data-tab="excursion">MAE / MFE</button>
+    <button role="tab" data-tab="paths">Trade paths</button>
+    <button role="tab" data-tab="conditions">Conditions</button>
+    <button role="tab" data-tab="runs">All runs</button>
+    <button role="tab" data-tab="montecarlo">Monte Carlo</button>
+    <button role="tab" data-tab="trades">Trades</button>
+  </div>
+
+  <section role="tabpanel" id="tab-overview" class="grid">
+    <div class="span-12 tiles" id="tiles"></div>
+    <div class="card span-8">
+      <h2>Equity curve</h2>
+      <p class="explain">Cumulative points, at each trade's exit.</p>
+      <div class="legend" id="eqLegend"></div>
+      <div id="equity"></div>
+    </div>
+    <div class="card span-4">
+      <h2>Settings that differ from the comparison run</h2>
+      <p class="explain">Includes CodeVersion when the strategy's logic changed.</p>
+      <div id="diff"></div>
+    </div>
+    <div class="card span-6">
+      <h2>Points by exit reason</h2>
+      <p class="explain">Total points per exit; number of trades in brackets.</p>
+      <div id="reasons"></div>
+    </div>
+    <div class="card span-6">
+      <h2>Longs vs shorts</h2>
+      <p class="explain">Entry-type filter applies; side filter does not.</p>
+      <div id="sides"></div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="tab-excursion" hidden>
+    <form class="filters" id="excForm" style="margin-top:0">
+      <label>Units <select id="excUnits">
+        <option value="pts">Points</option>
+        <option value="atr">ATR multiples (each trade / its ATR at entry)</option>
+      </select></label>
+      <label class="check"><input id="excSplit" type="checkbox"> Split the period in half</label>
+    </form>
+    <div class="legend dots" id="excLegend"></div>
+    <div class="grid" id="excPanels"></div>
+  </section>
+
+  <section role="tabpanel" id="tab-paths" hidden>
+    <form class="filters" id="pathsForm" style="margin-top:0">
+      <label>Minutes since entry to show <input id="pathMinutes" type="number" min="1" step="1" value="180"></label>
+      <label class="check"><input id="pathSplit" type="checkbox"> Split the period in half</label>
+      <button type="submit" class="btn">Update charts</button>
+      <span class="sub" id="pathsNote"></span>
+    </form>
+    <div class="legend dots" id="pathsLegend"></div>
+    <div class="grid" id="pathPanels"></div>
+    <div class="sub" id="pngLink" style="margin-top:10px"></div>
+  </section>
+
+  <section role="tabpanel" id="tab-conditions" hidden>
+    <form class="filters" id="condForm" style="margin-top:0">
+      <label class="check"><input id="condSplit" type="checkbox"> Split the period in half</label>
+      <span class="sub">Market conditions when each trade was entered, from completed bars only. Filters apply; the comparison run is not used here.</span>
+    </form>
+    <div class="grid" id="condPanels"></div>
+  </section>
+
+  <section role="tabpanel" id="tab-runs" hidden>
+    <div class="card">
+      <h2>All runs <span class="sub">(click a row to select it; changes are against the run before)</span></h2>
+      <div class="scroll"><table id="runs"></table></div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="tab-montecarlo" hidden>
+    <form class="filters" id="mcForm" style="margin-top:0">
+      <label>Simulations <input id="mcRuns" type="number" min="100" max="20000" step="100" value="2000"></label>
+      <label>Method <select id="mcMethod">
+        <option value="bootstrap">Resample trades (with replacement)</option>
+        <option value="shuffle">Shuffle the order (same trades)</option>
+      </select></label>
+      <button type="submit" class="btn">Run simulation</button>
+    </form>
+    <p class="explain" id="mcExplain"></p>
+    <div class="grid">
+      <div class="span-12 tiles" id="mcTiles"></div>
+      <div class="card span-12">
+        <h2>Range of equity curves</h2>
+        <p class="explain">Cumulative points by trade number. Dark band: middle 50% of simulations; light band: middle 90%; line: median. The orange line is the real sequence.</p>
+        <div class="legend" id="mcLegend"></div>
+        <div id="mcFan"></div>
+      </div>
+      <div class="card span-6">
+        <h2>Final result</h2>
+        <p class="explain">Total points at the end of each simulation.</p>
+        <div id="mcFinal"></div>
+      </div>
+      <div class="card span-6">
+        <h2>Worst drawdown</h2>
+        <p class="explain">Largest fall from a peak in each simulation (points).</p>
+        <div id="mcDD"></div>
+      </div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="tab-trades" hidden>
+    <div class="card">
+      <h2>Trades in the selected run <span class="sub">(filters apply)</span></h2>
+      <div class="scroll"><table id="trades"></table></div>
+    </div>
+  </section>
+
+  <div class="tooltip" id="tip"></div>
+</div>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const C = DATA.columns.reduce((m, c, i) => (m[c] = i, m), {});
+const runs = DATA.runs;
+const $ = id => document.getElementById(id);
+const tip = $("tip");
+const fmt = (v, d = 2) => (v > 0 ? "+" : "") + v.toFixed(d);
+const el = (tag, attrs = {}, text) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const svgEl = (tag, attrs = {}) => {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+};
+const svgText = (attrs, text) => { const t = svgEl("text", attrs); t.textContent = text; return t; };
+function refLine(svg, px, top, bottom, label, right) {   // dashed reference line; label flips left near the edge
+  svg.append(svgEl("line", { x1: px, x2: px, y1: top, y2: bottom, stroke: "var(--ink-2)", "stroke-dasharray": "4 3", opacity: 0.6 }));
+  const nearRight = px > right - 40;
+  svg.append(svgText({ class: "ref", x: nearRight ? px - 4 : px + 4, y: top + 10, "text-anchor": nearRight ? "end" : "start" }, label));
+}
+const hideTip = () => { tip.style.display = "none"; };
+function showTip(ev) {
+  tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let lx = ev.clientX + 14, ly = ev.clientY + 14;
+  if (lx + w > innerWidth - 8) lx = ev.clientX - w - 14;
+  if (ly + h > innerHeight - 8) ly = ev.clientY - h - 14;
+  tip.style.left = lx + "px"; tip.style.top = ly + "px";
+}
+
+// ---- settings changes between runs ---------------------------------------------
+function diffParams(a, b) {
+  const keys = new Set([...Object.keys(a.params), ...Object.keys(b.params)]);
+  const out = [];
+  for (const k of [...keys].sort()) if (a.params[k] !== b.params[k]) out.push([k, a.params[k], b.params[k]]);
+  return out;
+}
+const runIndex = id => runs.findIndex(r => r.id === id);
+function changeText(i) {
+  if (i === 0) return "first run";
+  const d = diffParams(runs[i - 1], runs[i]);
+  if (!d.length) return "no setting changed";
+  return d.map(([k, a, b]) => `${k} ${a ?? "-"} → ${b ?? "-"}`).join(", ");
+}
+const runLabel = (r, i) => `${r.time} · ${changeText(i)}`;
+const param = (run, k) => { const v = parseFloat(run.params[k]); return isFinite(v) ? v : null; };
+const paramOn = (run, k) => (run.params[k] || "").toLowerCase() === "true";
+
+// ---- stats -----------------------------------------------------------------------
+function filtered(run) {
+  const type = $("typeSel").value, side = $("sideSel").value;
+  return run.trades.filter(t => (!type || t[C.type] === type) && (!side || t[C.dir] === +side));
+}
+function stats(trades) {
+  const pts = trades.map(t => t[C.pts]);
+  const wins = pts.filter(p => p > 0), losses = pts.filter(p => p < 0);   // breakeven (0) is neither
+  const grossWin = wins.reduce((a, b) => a + b, 0), grossLoss = -losses.reduce((a, b) => a + b, 0);
+  const sorted = [...trades].sort((a, b) => a[C.exit] < b[C.exit] ? -1 : 1);
+  let cum = 0, peak = 0, dd = 0;
+  for (const t of sorted) { cum += t[C.pts]; peak = Math.max(peak, cum); dd = Math.max(dd, peak - cum); }
+  return {
+    n: trades.length, total: grossWin - grossLoss, winRate: trades.length ? wins.length / trades.length : 0,
+    avgWin: wins.length ? grossWin / wins.length : 0, avgLoss: losses.length ? -grossLoss / losses.length : 0,
+    pf: grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? Infinity : 0), maxDD: dd,
+  };
+}
+function niceTicks(min, max, count) {
+  const span = max - min || 1, step0 = span / count, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= step0);
+  const ticks = []; for (let v = Math.ceil(min / step) * step; v <= max + 1e-9; v += step) ticks.push(+v.toFixed(10));
+  return ticks;
+}
+function legendInto(box, series) {
+  box.replaceChildren();
+  for (const s of series) { const sp = el("span", {}, s.name); sp.style.setProperty("--c", `var(${s.color})`); box.append(sp); }
+}
+
+// ---- overview: tiles -----------------------------------------------------------------
+function renderTiles(s, c) {
+  const box = $("tiles"); box.replaceChildren();
+  const items = [
+    ["Total points", s.total, c && c.total, v => fmt(v, 2), true],
+    ["Trades", s.n, c && c.n, v => String(v), null],
+    ["Win rate", s.winRate * 100, c && c.winRate * 100, v => v.toFixed(1) + "%", true],
+    ["Profit factor", s.pf, c && c.pf, v => isFinite(v) ? v.toFixed(2) : "∞", true],
+    ["Avg win / avg loss", s.avgWin, null, () => `${fmt(s.avgWin)} / ${fmt(s.avgLoss)}`, null],
+    ["Max drawdown (pts)", s.maxDD, c && c.maxDD, v => v.toFixed(2), false],
+  ];
+  for (const [label, v, cv, f, higherIsBetter] of items) {
+    const tile = el("div", { class: "card tile" });
+    tile.append(el("div", { class: "label" }, label), el("div", { class: "value" }, f(v)));
+    const delta = el("div", { class: "delta" });
+    if (cv !== null && cv !== undefined && isFinite(v) && isFinite(cv)) {
+      const d = v - cv;
+      if (Math.abs(d) < 1e-9) delta.textContent = "same as comparison";
+      else {
+        const good = higherIsBetter === null ? null : (d > 0) === higherIsBetter;
+        const span = el("span", { class: good === null ? "" : good ? "up" : "down" },
+          (d > 0 ? "▲ " : "▼ ") + (label === "Win rate" ? Math.abs(d).toFixed(1) + " pp" : Math.abs(d).toFixed(label === "Trades" ? 0 : 2)));
+        delta.append(span, document.createTextNode(" vs comparison"));
+      }
+    } else delta.textContent = " ";
+    tile.append(delta);
+    box.append(tile);
+  }
+}
+
+// ---- overview: equity curve -----------------------------------------------------------
+function equitySeries(trades) {
+  const sorted = [...trades].sort((a, b) => a[C.exit] < b[C.exit] ? -1 : 1);
+  let cum = 0;
+  return sorted.map(t => ({ t: Date.parse(t[C.exit].replace(" ", "T")), v: (cum += t[C.pts]), trade: t }));
+}
+function renderEquity(series) {
+  const box = $("equity"); box.replaceChildren();
+  const live = series.filter(s => s.points.length);
+  legendInto($("eqLegend"), live.length > 1 ? live : []);
+  if (!live.length) { box.append(el("div", { class: "empty" }, "No trades for this filter.")); return; }
+  const W = box.clientWidth || 800, H = 300, m = { l: 52, r: 16, t: 10, b: 28 };
+  const all = live.flatMap(s => s.points);
+  const t0 = Math.min(...all.map(p => p.t)), t1 = Math.max(...all.map(p => p.t));
+  const vs = all.map(p => p.v).concat([0]);
+  const yt = niceTicks(Math.min(...vs), Math.max(...vs), 5);
+  const v0 = Math.min(yt[0], ...vs), v1 = Math.max(yt[yt.length - 1], ...vs);
+  const x = t => m.l + (t1 === t0 ? 0 : (t - t0) / (t1 - t0)) * (W - m.l - m.r);
+  const y = v => m.t + (1 - (v - v0) / (v1 - v0 || 1)) * (H - m.t - m.b);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": "Equity curve" });
+  for (const v of yt) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v));
+  }
+  const days = (t1 - t0) / 864e5, xt = 6;
+  for (let i = 0; i <= xt; i++) {
+    const t = t0 + (t1 - t0) * i / xt;
+    svg.append(svgText({ x: x(t), y: H - 8, "text-anchor": i === 0 ? "start" : i === xt ? "end" : "middle" },
+      new Date(t).toLocaleDateString(undefined, days > 400 ? { year: "2-digit", month: "short" } : { month: "short", day: "numeric" })));
+  }
+  for (const s of [...live].reverse()) {
+    const pts = [[x(s.points[0].t), y(0)], ...s.points.map(p => [x(p.t), y(p.v)])];
+    svg.append(svgEl("path", { d: "M" + pts.map(p => p.join(",")).join("L"), fill: "none",
+      stroke: `var(${s.color})`, "stroke-width": 2, "stroke-linejoin": "round" }));
+  }
+  const cross = svgEl("line", { y1: m.t, y2: H - m.b, stroke: "var(--axis)", visibility: "hidden" });
+  svg.append(cross);
+  const dots = live.map(s => { const c = svgEl("circle", { r: 4, fill: `var(${s.color})`, stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" }); svg.append(c); return c; });
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" });
+  svg.append(hit);
+  const valueAt = (s, t) => { let last = null; for (const p of s.points) { if (p.t <= t) last = p; else break; } return last; };
+  hit.addEventListener("pointermove", ev => {
+    const r = svg.getBoundingClientRect(), px = ev.clientX - r.left;
+    const t = t0 + (px - m.l) / (W - m.l - m.r) * (t1 - t0);
+    const near = live[0].points.reduce((a, p) => Math.abs(p.t - t) < Math.abs(a.t - t) ? p : a);
+    cross.setAttribute("x1", x(near.t)); cross.setAttribute("x2", x(near.t)); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", { class: "t-head" }, new Date(near.t).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })));
+    live.forEach((s, i) => {
+      const p = valueAt(s, near.t);
+      if (p) { dots[i].setAttribute("cx", x(near.t)); dots[i].setAttribute("cy", y(p.v)); dots[i].setAttribute("visibility", "visible"); }
+      else dots[i].setAttribute("visibility", "hidden");
+      const row = el("div", { class: "t-row" }); const key = el("span", { class: "key" }); key.style.background = `var(${s.color})`;
+      row.append(key, el("b", {}, p ? fmt(p.v) : "–"), el("span", {}, s.name)); tip.append(row);
+    });
+    const tr = near.trade;
+    tip.append(el("div", { class: "t-head", style: "margin-top:6px" },
+      `Trade ${tr[C.id]} (${tr[C.type]} ${tr[C.dir] > 0 ? "long" : "short"}): ${fmt(tr[C.pts])} pts, ${tr[C.reason]}`));
+    showTip(ev);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); dots.forEach(d => d.setAttribute("visibility", "hidden")); hideTip(); });
+  box.append(svg);
+}
+
+// ---- overview: exit reasons, sides, settings diff ----------------------------------------
+function renderReasons(trades) {
+  const box = $("reasons"); box.replaceChildren();
+  if (!trades.length) { box.append(el("div", { class: "empty" }, "No trades for this filter.")); return; }
+  const g = {};
+  for (const t of trades) { const k = t[C.reason]; (g[k] = g[k] || { n: 0, sum: 0 }); g[k].n++; g[k].sum += t[C.pts]; }
+  const rows = Object.entries(g).sort((a, b) => b[1].sum - a[1].sum);
+  const lo = Math.min(0, ...rows.map(r => r[1].sum)), hi = Math.max(0, ...rows.map(r => r[1].sum));
+  const span = hi - lo || 1, zero = (0 - lo) / span * 100;
+  const grid = el("div", { class: "bars" });
+  for (const [name, v] of rows) {
+    const nm = el("div", { class: "name" }, name + " "); nm.append(el("small", {}, `(${v.n})`));
+    const track = el("div", { class: "track" });
+    const z = el("div", { class: "zero" }); z.style.left = zero + "%"; track.append(z);
+    const bar = el("div", { class: "bar", tabindex: "0", "aria-label": `${name}: ${v.n} trades, ${fmt(v.sum)} points` });
+    const w = Math.abs(v.sum) / span * 100;
+    bar.style.left = (v.sum >= 0 ? zero : zero - w) + "%"; bar.style.width = Math.max(w, 0.4) + "%";
+    bar.style.background = v.sum >= 0 ? "var(--pos)" : "var(--neg)";
+    const show = ev => {
+      tip.replaceChildren(el("div", { class: "t-head" }, name));
+      tip.append(el("div", {}, `${fmt(v.sum)} pts total`), el("div", {}, `${v.n} trades, avg ${fmt(v.sum / v.n)} pts`));
+      if (ev.clientX === undefined) { const r = bar.getBoundingClientRect(); ev = { clientX: r.right, clientY: r.top }; }
+      showTip(ev);
+    };
+    bar.addEventListener("pointermove", show); bar.addEventListener("focus", show);
+    bar.addEventListener("pointerleave", hideTip); bar.addEventListener("blur", hideTip);
+    track.append(bar);
+    grid.append(nm, track, el("div", { class: "val" }, fmt(v.sum, 1)));
+  }
+  box.append(grid);
+}
+function renderSides(run) {
+  const type = $("typeSel").value;
+  const base = run.trades.filter(t => !type || t[C.type] === type);
+  const st = [["Longs", base.filter(t => t[C.dir] > 0)], ["Shorts", base.filter(t => t[C.dir] < 0)], ["All", base]].map(([n, t]) => [n, stats(t)]);
+  const tbl = el("table");
+  const head = el("tr"); head.append(el("th")); for (const [n] of st) head.append(el("th", { class: "num" }, n));
+  tbl.append(head);
+  const lines = [
+    ["Trades", s => String(s.n)], ["Win rate", s => (s.winRate * 100).toFixed(1) + "%"],
+    ["Total points", s => fmt(s.total)], ["Avg win", s => fmt(s.avgWin)], ["Avg loss", s => fmt(s.avgLoss)],
+    ["Profit factor", s => isFinite(s.pf) ? s.pf.toFixed(2) : "∞"], ["Max drawdown", s => s.maxDD.toFixed(2)],
+  ];
+  for (const [label, f] of lines) {
+    const tr = el("tr"); tr.append(el("td", {}, label));
+    for (const [, s] of st) tr.append(el("td", { class: "num" }, f(s)));
+    tbl.append(tr);
+  }
+  $("sides").replaceChildren(tbl);
+}
+function renderDiff(run, cmp) {
+  const box = $("diff"); box.replaceChildren();
+  if (!cmp) { box.append(el("div", { class: "empty" }, "No comparison run selected.")); return; }
+  const d = diffParams(cmp, run);
+  if (!d.length) { box.append(el("div", { class: "empty" }, "Same settings and code version.")); return; }
+  const tbl = el("table");
+  const h = el("tr"); h.append(el("th", {}, "Setting"), el("th", { class: "num" }, "Comparison"), el("th", { class: "num" }, "Selected")); tbl.append(h);
+  for (const [k, a, b] of d) { const tr = el("tr"); tr.append(el("td", {}, k), el("td", { class: "num" }, a ?? "-"), el("td", { class: "num" }, b ?? "-")); tbl.append(tr); }
+  box.append(tbl);
+}
+
+// ---- MAE / MFE: scatter ----------------------------------------------------------------
+const OUTCOMES = [["win", "Winners", "--pos"], ["flat", "Breakeven", "--flat"], ["loss", "Losers", "--neg"]];
+const outcome = p => p > 0 ? "win" : p < 0 ? "loss" : "flat";
+function scatter(box, trades, xKey, opts) {
+  box.replaceChildren();
+  if (!trades.length) { box.append(el("div", { class: "empty" }, "No trades for this filter.")); return; }
+  const W = box.clientWidth || 600, H = 340, m = { l: 48, r: 16, t: 12, b: 40 };
+  const dom = opts.domain || trades;   // range source, so split halves share axes
+  const xs = dom.map(t => t[xKey]).concat(opts.xRefs.map(r => r.v), [0]);
+  const ys = dom.map(t => t[C.pts]).concat([0]);
+  const xt = niceTicks(Math.min(...xs), Math.max(...xs), 6), yt = niceTicks(Math.min(...ys), Math.max(...ys), 6);
+  const x0 = Math.min(xt[0], ...xs), x1 = Math.max(xt[xt.length - 1], ...xs);
+  const y0 = Math.min(yt[0], ...ys), y1 = Math.max(yt[yt.length - 1], ...ys);
+  const x = v => m.l + (v - x0) / (x1 - x0 || 1) * (W - m.l - m.r);
+  const y = v => m.t + (1 - (v - y0) / (y1 - y0 || 1)) * (H - m.t - m.b);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": opts.label });
+  for (const v of yt) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v));
+  }
+  for (const v of xt) {
+    svg.append(svgEl("line", { x1: x(v), x2: x(v), y1: m.t, y2: H - m.b, stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: x(v), y: H - m.b + 16, "text-anchor": "middle" }, v));
+  }
+  svg.append(svgText({ x: m.l + (W - m.l - m.r) / 2, y: H - 4, "text-anchor": "middle" }, opts.xTitle));
+  svg.append(svgText({ x: 12, y: m.t + (H - m.t - m.b) / 2, "text-anchor": "middle", transform: `rotate(-90 12 ${m.t + (H - m.t - m.b) / 2})` }, opts.yTitle || "final result (points)"));
+  if (opts.diagonal) {   // exit at the best point = no giveback
+    const a = Math.max(x0, y0, 0), b = Math.min(x1, y1);
+    if (b > a) svg.append(svgEl("line", { x1: x(a), y1: y(a), x2: x(b), y2: y(b), stroke: "var(--axis)", "stroke-dasharray": "2 3" }));
+  }
+  for (const r of opts.xRefs) {
+    refLine(svg, x(r.v), m.t, H - m.b, r.label, W - m.r);
+  }
+  const pts = trades.map(t => ({ t, px: x(t[xKey]), py: y(t[C.pts]) }));
+  for (const [cls, , color] of OUTCOMES)   // winners drawn last, on top
+    for (const p of pts) if (outcome(p.t[C.pts]) === cls)
+      svg.append(svgEl("circle", { cx: p.px, cy: p.py, r: 4, fill: `var(${color})`, "fill-opacity": 0.7, stroke: "var(--surface)", "stroke-width": 1 }));
+  const ring = svgEl("circle", { r: 7, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5, visibility: "hidden" });
+  svg.append(ring);
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" });
+  svg.append(hit);
+  hit.addEventListener("pointermove", ev => {   // nearest dot within 24 px
+    const r = svg.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+    let best = null, bd = 24 * 24;
+    for (const p of pts) { const d = (p.px - mx) ** 2 + (p.py - my) ** 2; if (d < bd) { bd = d; best = p; } }
+    if (!best) { ring.setAttribute("visibility", "hidden"); hideTip(); return; }
+    ring.setAttribute("cx", best.px); ring.setAttribute("cy", best.py); ring.setAttribute("visibility", "visible");
+    const t = best.t;
+    tip.replaceChildren(el("div", { class: "t-head" }, `Trade ${t[C.id]} · ${t[C.type]} ${t[C.dir] > 0 ? "long" : "short"} · ${t[C.entry]}`));
+    for (const [label, v] of [["final", t[C.pts]], ["best (MFE)", t[C.mfe]], ["worst (MAE)", t[C.mae]]]) {
+      const row = el("div", { class: "t-row" }); row.append(el("b", {}, fmt(v)), el("span", {}, label)); tip.append(row);
+    }
+    tip.append(el("div", { class: "t-head", style: "margin-top:4px" }, `${t[C.reason]}, ${t[C.min]} min`));
+    showTip(ev);
+  });
+  hit.addEventListener("pointerleave", () => { ring.setAttribute("visibility", "hidden"); hideTip(); });
+  box.append(svg);
+}
+
+// ---- MAE / MFE: share curves ---------------------------------------------------------------
+function shareCurve(values) {   // values >= 0; returns [[x, % of values >= x]]
+  if (!values.length) return [];
+  const max = Math.max(...values), step = max > 80 ? 1 : max > 25 ? 0.25 : 0.05, out = [];
+  for (let v = 0; v <= max + 1e-9; v += step) out.push([v, values.filter(a => a >= v - 1e-9).length / values.length * 100]);
+  return out;
+}
+function curveChart(box, series, opts) {
+  box.replaceChildren();
+  const live = series.filter(s => s.pts.length);
+  if (!live.length) { box.append(el("div", { class: "empty" }, opts.emptyText || "No trades for this filter.")); return; }
+  const W = box.clientWidth || 600, H = 280, m = { l: 44, r: 16, t: 12, b: 40 };
+  const xmax = Math.max(opts.xmax || 0, ...live.map(s => s.pts[s.pts.length - 1][0]), ...opts.xRefs.map(r => r.v));
+  const xt = niceTicks(0, opts.xLimit ? Math.min(xmax, opts.xLimit) : xmax, 6);
+  const x1 = Math.max(xt[xt.length - 1], 1);
+  const x = v => m.l + v / x1 * (W - m.l - m.r);
+  const y = v => m.t + (1 - v / 100) * (H - m.t - m.b);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": opts.label });
+  for (const v of [0, 25, 50, 75, 100]) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v + "%"));
+  }
+  for (const v of xt) svg.append(svgText({ x: x(v), y: H - m.b + 16, "text-anchor": "middle" }, v));
+  svg.append(svgText({ x: m.l + (W - m.l - m.r) / 2, y: H - 4, "text-anchor": "middle" }, opts.xTitle));
+  for (const r of opts.xRefs) if (r.v <= x1) {
+    refLine(svg, x(r.v), m.t, H - m.b, r.label, W - m.r);
+  }
+  const clip = s => s.pts.filter(p => p[0] <= x1);
+  for (const s of [...live].reverse())
+    svg.append(svgEl("path", { d: "M" + clip(s).map(p => `${x(p[0])},${y(p[1])}`).join("L"), fill: "none",
+      stroke: `var(${s.color})`, "stroke-width": 2, "stroke-linejoin": "round" }));
+  const cross = svgEl("line", { y1: m.t, y2: H - m.b, stroke: "var(--axis)", visibility: "hidden" });
+  svg.append(cross);
+  const dots = live.map(s => { const c = svgEl("circle", { r: 4, fill: `var(${s.color})`, stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" }); svg.append(c); return c; });
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" });
+  svg.append(hit);
+  hit.addEventListener("pointermove", ev => {
+    const r = svg.getBoundingClientRect();
+    const xv = Math.max(0, Math.min(x1, (ev.clientX - r.left - m.l) / (W - m.l - m.r) * x1));
+    const snap = opts.snap || 0.25, xs = +(Math.round(xv / snap) * snap).toFixed(4);
+    cross.setAttribute("x1", x(xs)); cross.setAttribute("x2", x(xs)); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", { class: "t-head" }, opts.tipHead(xs)));
+    live.forEach((s, i) => {
+      const p = s.pts.reduce((a, q) => q[0] <= xs + 1e-9 ? q : a, s.pts[0]);
+      dots[i].setAttribute("cx", x(xs)); dots[i].setAttribute("cy", y(p[1])); dots[i].setAttribute("visibility", "visible");
+      const row = el("div", { class: "t-row" }); const key = el("span", { class: "key" }); key.style.background = `var(${s.color})`;
+      row.append(key, el("b", {}, p[1].toFixed(1) + "%"), el("span", {}, s.name)); tip.append(row);
+    });
+    showTip(ev);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); dots.forEach(d => d.setAttribute("visibility", "hidden")); hideTip(); });
+  box.append(svg);
+}
+// The whole test, or its two halves by entry time (midpoint of the first and last entry).
+// keep() works on any trade, so a comparison run is cut at the same dates.
+function periodsFor(trades, split) {
+  const entryMs = t => Date.parse(t[C.entry].replace(" ", "T"));
+  const day = ms => new Date(ms).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  if (!trades.length) return { split: false, periods: [{ label: "", keep: () => true }] };
+  const times = trades.map(entryMs), tFirst = Math.min(...times), tLast = Math.max(...times), mid = tFirst + (tLast - tFirst) / 2;
+  if (!split || trades.length < 2) return { split: false, periods: [{ label: `${day(tFirst)} – ${day(tLast)}`, keep: () => true }] };
+  return { split: true, periods: [
+    { label: `first half, ${day(tFirst)} – ${day(mid)}`, keep: t => entryMs(t) < mid },
+    { label: `second half, ${day(mid)} – ${day(tLast)}`, keep: t => entryMs(t) >= mid }] };
+}
+function placeholderCard(title, height) {
+  const ph = el("div", { class: "card span-6" });
+  ph.append(el("h2", {}, title), el("p", { class: "explain" }, "\u00a0"));
+  const msg = el("div", { class: "placeholder" },
+    "Tick \u201cSplit the period in half\u201d above to compare the first and second half of the test period here.");
+  msg.style.height = height + "px";
+  ph.append(msg);
+  return ph;
+}
+// Trades in ATR multiples: points / ATR at entry. Trades without an ATR (older exports) are left out.
+function inAtr(trades) {
+  return trades.filter(t => t[C.atr] > 0).map(t => {
+    const c = t.slice(), a = t[C.atr];
+    c[C.pts] = t[C.pts] / a; c[C.mfe] = t[C.mfe] / a; c[C.mae] = t[C.mae] / a;
+    return c;
+  });
+}
+function renderExcursion(run, cmp) {
+  const atrMode = $("excUnits").value === "atr";
+  let f = filtered(run), fc = cmp ? filtered(cmp) : null;
+  if (atrMode) {
+    const missing = f.filter(t => !(t[C.atr] > 0)).length;
+    f = inAtr(f); fc = fc ? inAtr(fc) : null;
+    if (fc && !fc.length) fc = null;
+    if (!f.length) {
+      $("excLegend").replaceChildren();
+      $("excPanels").replaceChildren(el("div", { class: "card span-12 empty" },
+        "This run has no ATR at entry: it was exported before ATR was added. Run the backtest again to use ATR multiples."));
+      return;
+    }
+    if (missing) $("excPanels").dataset.note = `${missing} trades without ATR left out`;
+  }
+  const U = atrMode ? "ATR" : "points", u = atrMode ? " ATR" : " points";
+  const legend = $("excLegend"); legend.replaceChildren();
+  for (const [cls, name, color] of OUTCOMES) {
+    const n = f.filter(t => outcome(t[C.pts]) === cls).length;
+    const sp = el("span", {}, `${name} (${n})`); sp.style.setProperty("--c", `var(${color})`); legend.append(sp);
+  }
+  const t1 = paramOn(run, "EnableTarget1") ? param(run, "Target1Points") : null;
+  const t2 = paramOn(run, "EnableTarget2") ? param(run, "Target2Points") : null;
+  const stop = paramOn(run, "EnableStopLoss") && (run.params.StopType || "Points") === "Points" ? param(run, "StopPoints") : null;
+  const mfeRefs = atrMode ? [] : [t1 !== null && { v: t1, label: "T1" }, t2 !== null && { v: t2, label: "T2" }].filter(Boolean);
+  const stopRefs = !atrMode && stop !== null ? [{ v: -stop, label: "stop" }] : [];
+  const stopPos = !atrMode && stop !== null ? [{ v: stop, label: "stop" }] : [];
+  const { split, periods } = periodsFor(f, $("excSplit").checked);
+  // shared axes: every card is scaled to the whole filtered run (and the comparison run for curves)
+  const both = fc ? f.concat(fc) : f;
+  const mfeMax = Math.max(0, ...both.map(t => t[C.mfe]));
+  const maeMax = Math.max(0, ...both.filter(t => t[C.pts] > 0).map(t => -t[C.mae]));
+  const curveSets = per => {
+    const sets = [{ name: "Selected: " + run.time, color: "--s1", trades: f.filter(per.keep) }];
+    if (fc) sets.push({ name: "Comparison: " + cmp.time, color: "--s2", trades: fc.filter(per.keep) });
+    return sets;
+  };
+  const kinds = [
+    { title: "MFE: best open profit vs final result", height: 340,
+      explain: "Each dot is a trade. Dots far below the diagonal gave back most of their best move." + (atrMode ? "" : " Dashed: T1 and T2."),
+      draw: (holder, per) => scatter(holder, f.filter(per.keep), C.mfe, { label: "MFE vs result", domain: f, yTitle: `final result (${U})`,
+        xTitle: `best open profit during the trade, MFE (${U})`, xRefs: mfeRefs, diagonal: true }) },
+    { title: "MAE: worst open loss vs final result", height: 340,
+      explain: "How far each trade went against you first. Winners on the left needed room." + (atrMode ? "" : " Dashed: the stop."),
+      draw: (holder, per) => scatter(holder, f.filter(per.keep), C.mae, { label: "MAE vs result", domain: f, yTitle: `final result (${U})`,
+        xTitle: `worst open loss during the trade, MAE (${U})`, xRefs: stopRefs }) },
+    { title: "How many trades reached each profit level", height: 280, legend: true,
+      explain: `Share of trades whose best open profit reached at least X${u}. Read a target here.`,
+      draw: (holder, per, legendBox) => {
+        const series = curveSets(per).map(s => ({ name: s.name, color: s.color, pts: shareCurve(s.trades.map(t => Math.max(0, t[C.mfe]))) }));
+        legendInto(legendBox, series.length > 1 ? series : []);
+        curveChart(holder, series, { label: "Share of trades reaching each profit level", xTitle: `best open profit reached, at least (${U})`,
+          xRefs: mfeRefs, xLimit: atrMode ? 8 : 60, xmax: mfeMax, snap: atrMode ? 0.05 : 0.25, tipHead: v => `Reached at least +${v}${u}` });
+      } },
+    { title: "How far winners went against you first", height: 280, legend: true,
+      explain: `Share of winning trades whose worst point was at least X${u} against you: a stop of X${u} would have cut them. Winners can only go as deep as the stop used in that run.`,
+      draw: (holder, per, legendBox) => {
+        const series = curveSets(per).map(s => ({ name: s.name, color: s.color,
+          pts: shareCurve(s.trades.filter(t => t[C.pts] > 0).map(t => Math.max(0, -t[C.mae]))) }));
+        legendInto(legendBox, series.length > 1 ? series : []);
+        curveChart(holder, series, { label: "Share of winners going against you", xTitle: `went against you first, at least (${U})`,
+          xRefs: stopPos, xmax: maeMax, snap: atrMode ? 0.05 : 0.25,
+          tipHead: v => `Winners that first went ${v}${u} or more against you`, emptyText: "No winning trades in this period." });
+      } },
+  ];
+  const box = $("excPanels"); box.replaceChildren();
+  if (atrMode) {
+    const note = el("p", { class: "explain span-12" }, "Each trade is divided by the chart-bar ATR when it was entered, so periods with different volatility compare fairly. "
+      + "T1, T2 and the stop are fixed in points, so they are not drawn here." + (box.dataset.note ? ` (${box.dataset.note}.)` : ""));
+    delete box.dataset.note;
+    box.append(note);
+  }
+  for (const k of kinds) {   // left: whole period or first half; right: second half or placeholder
+    for (const per of periods) {
+      const card = el("div", { class: "card span-6" });
+      const n = f.filter(per.keep).length;
+      const h = el("h2", {}, k.title + " "); h.append(el("span", { class: "sub" }, `${per.label} · ${n} trades`));
+      card.append(h, el("p", { class: "explain" }, k.explain));
+      const legendBox = el("div", { class: "legend" });
+      if (k.legend) card.append(legendBox);
+      const holder = el("div"); card.append(holder); box.append(card);
+      k.draw(holder, per, legendBox);
+    }
+    if (!split) box.append(placeholderCard(k.title + ": second period", k.height));
+  }
+}
+
+// ---- other tabs ----------------------------------------------------------------------------
+// ---- trade paths (drawn from <run>/paths.js) --------------------------------------------------
+function loadPaths(run, done) {
+  if (window.PATHS && PATHS[run.id]) { done(); return; }
+  const sc = document.createElement("script");
+  sc.src = run.id + "/paths.js";
+  sc.onload = done;
+  sc.onerror = () => { $("pathPanels").replaceChildren(el("div", { class: "empty span-12" },
+    "No paths.js for this run. Run Dornell_Dashboard.py again to create it.")); };
+  document.head.append(sc);
+}
+function tradePath(t, closes) {   // [[minute, points]] from entry (0, 0) to the exit fill
+  const pts = [[0, 0]];
+  (closes || []).forEach((v, i) => pts.push([i + 1, v]));
+  pts.push([Math.max(t[C.min], pts[pts.length - 1][0]), t[C.pts]]);
+  return pts;
+}
+function cutAt(path, maxMin) {   // keep the part up to maxMin, interpolating the cut point
+  const out = [];
+  for (let i = 0; i < path.length; i++) {
+    const [x, y] = path[i];
+    if (x <= maxMin) { out.push([x, y]); continue; }
+    const [px, py] = path[i - 1];
+    out.push([maxMin, py + (y - py) * (maxMin - px) / (x - px || 1)]);
+    break;
+  }
+  return out;
+}
+function valueAtMinute(path, m) {   // interpolated P&L at minute m, null once the trade has exited
+  if (m > path[path.length - 1][0]) return null;
+  for (let i = 1; i < path.length; i++) if (path[i][0] >= m) {
+    const [px, py] = path[i - 1], [x, y] = path[i];
+    return py + (y - py) * (m - px) / (x - px || 1);
+  }
+  return path[path.length - 1][1];
+}
+function median(a) { if (!a.length) return null; const s = [...a].sort((p, q) => p - q), h = s.length >> 1; return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2; }
+function renderPaths(run) {
+  const box = $("pathPanels");
+  box.replaceChildren(el("div", { class: "empty span-12" }, "Loading paths…"));
+  $("pngLink").replaceChildren();
+  if (run.png) { $("pngLink").append(document.createTextNode("Image from Dornell_Trade_Paths.py: "));
+    $("pngLink").append(el("a", { href: run.png, target: "_blank" }, "trade_paths.png")); }
+  loadPaths(run, () => { if (activeTab === "paths" && $("runSel").value === run.id) drawPaths(run); });
+}
+function drawPaths(run) {
+  const box = $("pathPanels"); box.replaceChildren();
+  const maxMin = Math.max(1, Math.round(+$("pathMinutes").value || 180));
+  const closes = PATHS[run.id];
+  const side = $("sideSel").value;
+  const sides = [[1, "Longs"], [-1, "Shorts"]].filter(([d]) => !side || d === +side);
+  const typed = filtered(run);
+  const { split, periods } = periodsFor(typed, $("pathSplit").checked);
+  const groups = [];
+  for (const [d, name] of sides) for (const per of periods) {
+    const trades = typed.filter(t => t[C.dir] === d && per.keep(t));
+    groups.push({ name, period: per.label, trades, paths: trades.map(t => ({ t, path: tradePath(t, closes[t[C.id]]) })) });
+  }
+  // shared y scale over the visible part of every path
+  let ymin = 0, ymax = 0;
+  for (const g of groups) for (const p of g.paths) for (const [, y] of cutAt(p.path, maxMin)) { ymin = Math.min(ymin, y); ymax = Math.max(ymax, y); }
+  const stop = paramOn(run, "EnableStopLoss") && (run.params.StopType || "Points") === "Points" ? param(run, "StopPoints") : null;
+  const t1 = paramOn(run, "EnableTarget1") ? param(run, "Target1Points") : null;
+  const t2 = paramOn(run, "EnableTarget2") ? param(run, "Target2Points") : null;
+  const tmin = paramOn(run, "EnableTimeExit") ? param(run, "TimeExitMinutes") : null;
+  const yRefs = [stop !== null && { v: -stop, label: "stop" }, t1 !== null && { v: t1, label: "T1" }, t2 !== null && { v: t2, label: "T2" }].filter(Boolean);
+  for (const r of yRefs) { ymin = Math.min(ymin, r.v); ymax = Math.max(ymax, r.v); }
+  const legend = $("pathsLegend"); legend.replaceChildren();
+  for (const [cls, name, color] of OUTCOMES) {
+    const n = groups.reduce((a, g) => a + g.trades.filter(t => outcome(t[C.pts]) === cls).length, 0);
+    const sp = el("span", {}, `${name} (${n})`); sp.style.setProperty("--c", `var(${color})`); legend.append(sp);
+  }
+  $("pathsNote").textContent = "Thick lines: median of the trades still open at each minute (3 or more). Dots: exits.";
+  // Two columns: left = first half (or the whole period), right = second half or a placeholder.
+  for (const g of groups) {
+    const card = el("div", { class: "card span-6" });
+    const s = stats(g.trades);
+    const h = el("h2", {}, `${g.name}: ${s.n} trades, ${fmt(s.total)} pts `); h.append(el("span", { class: "sub" }, g.period));
+    card.append(h, el("p", { class: "explain" }, s.n
+      ? `${(s.winRate * 100).toFixed(1)}% winners, avg win ${fmt(s.avgWin)}, avg loss ${fmt(s.avgLoss)}` : "No trades in this period."));
+    const holder = el("div"); card.append(holder); box.append(card);
+    pathPanel(holder, g, { maxMin, ymin, ymax, yRefs, tmin });
+    if (!split) {
+      const ph = el("div", { class: "card span-6" });
+      ph.append(el("h2", {}, `${g.name}: second period`), el("p", { class: "explain" }, " "));
+      const msg = el("div", { class: "placeholder" },
+        "Tick “Split the period in half” above and press Update charts to compare the first and second half of the test period here.");
+      msg.style.height = PANEL_HEIGHT + "px";
+      ph.append(msg); box.append(ph);
+    }
+  }
+}
+const PANEL_HEIGHT = 380 + 18 + 120 + 34;   // pathPanel's svg height (H1 + gap + H2 + bottom margin)
+function pathPanel(box, g, o) {
+  const W = box.clientWidth || 600, H1 = 380, H2 = 120, gap = 18, m = { l: 48, r: 40, t: 12, b: 34 };
+  const H = H1 + gap + H2 + m.b, pw = W - m.l - m.r;
+  const x = v => m.l + v / o.maxMin * pw;
+  const yt = niceTicks(o.ymin, o.ymax, 6);
+  const y0 = Math.min(yt[0], o.ymin), y1 = Math.max(yt[yt.length - 1], o.ymax);
+  const y = v => m.t + (1 - (v - y0) / (y1 - y0 || 1)) * (H1 - m.t);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": `${g.name} trade paths` });
+  for (const v of yt) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v));
+  }
+  for (const r of o.yRefs) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(r.v), y2: y(r.v), stroke: "var(--ink-2)", "stroke-dasharray": "4 3", opacity: 0.6 }));
+    svg.append(svgText({ class: "ref", x: W - m.r + 4, y: y(r.v) + 3 }, r.label));
+  }
+  const xt = niceTicks(0, o.maxMin, 8);
+  const top2 = H1 + gap, bottom2 = top2 + H2;
+  for (const v of xt) {
+    for (const [a, b] of [[m.t, H1], [top2, bottom2]]) svg.append(svgEl("line", { x1: x(v), x2: x(v), y1: a, y2: b, stroke: "var(--grid)" }));
+    svg.append(svgText({ x: x(v), y: bottom2 + 16, "text-anchor": "middle" }, v));
+  }
+  svg.append(svgText({ x: m.l + pw / 2, y: H - 2, "text-anchor": "middle" }, "minutes since entry"));
+  if (o.tmin !== null && o.tmin <= o.maxMin) {
+    refLine(svg, x(o.tmin), m.t, bottom2, "time exit", W - m.r);
+  }
+  // paths: losers, breakeven, then winners on top
+  const alpha = Math.min(0.6, Math.max(0.08, 25 / Math.max(1, g.paths.length)));
+  for (const [cls, , color] of OUTCOMES.slice().reverse()) {
+    let d = "";
+    const dots = [];
+    for (const p of g.paths) {
+      if (outcome(p.t[C.pts]) !== cls) continue;
+      const c = cutAt(p.path, o.maxMin);
+      d += "M" + c.map(([a, b]) => `${x(a).toFixed(1)},${y(b).toFixed(1)}`).join("L");
+      const last = p.path[p.path.length - 1];
+      if (last[0] <= o.maxMin) dots.push(last);
+    }
+    if (d) svg.append(svgEl("path", { d, fill: "none", stroke: `var(${color})`, "stroke-opacity": alpha, "stroke-width": 1 }));
+    for (const [a, b] of dots) svg.append(svgEl("circle", { cx: x(a), cy: y(b), r: 2.5, fill: `var(${color})`, "fill-opacity": Math.min(1, alpha * 1.5) }));
+  }
+  // medians and open counts per whole minute
+  const step = o.maxMin > 600 ? 5 : 1, grid = [];
+  for (let mm = 0; mm <= o.maxMin; mm += step) grid.push(mm);
+  const per = OUTCOMES.map(([cls, name, color]) => {
+    const ps = g.paths.filter(p => outcome(p.t[C.pts]) === cls).map(p => p.path);
+    const med = [], cnt = [];
+    for (const mm of grid) {
+      const vals = ps.map(pp => valueAtMinute(pp, mm)).filter(v => v !== null);
+      cnt.push(vals.length); med.push(vals.length >= 3 ? median(vals) : null);
+    }
+    return { cls, name, color, med, cnt };
+  });
+  const maxCnt = Math.max(1, ...per.flatMap(q => q.cnt));
+  const yc = v => bottom2 - v / maxCnt * H2;
+  for (const v of niceTicks(0, maxCnt, 3)) svg.append(svgText({ x: m.l - 8, y: yc(v) + 4, "text-anchor": "end" }, v));
+  svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: bottom2, y2: bottom2, stroke: "var(--axis)" }));
+  svg.append(svgText({ x: 12, y: top2 + H2 / 2, "text-anchor": "middle", transform: `rotate(-90 12 ${top2 + H2 / 2})` }, "open"));
+  svg.append(svgText({ x: 12, y: H1 / 2, "text-anchor": "middle", transform: `rotate(-90 12 ${H1 / 2})` }, "open P&L (points, 1m close)"));
+  for (const q of per) {
+    if (q.cls === "flat") continue;   // breakeven median sits on 0; counts still shown below
+    let d = "", pen = false;
+    q.med.forEach((v, i) => { if (v === null) { pen = false; return; } d += (pen ? "L" : "M") + `${x(grid[i]).toFixed(1)},${y(v).toFixed(1)}`; pen = true; });
+    if (d) {
+      svg.append(svgEl("path", { d, fill: "none", stroke: "var(--surface)", "stroke-width": 5, "stroke-linejoin": "round" }));
+      svg.append(svgEl("path", { d, fill: "none", stroke: `var(${q.color})`, "stroke-width": 3, "stroke-linejoin": "round" }));
+    }
+  }
+  for (const q of per) {
+    const d = "M" + grid.map((mm, i) => `${x(mm).toFixed(1)},${yc(q.cnt[i]).toFixed(1)}` + (i + 1 < grid.length ? `H${x(grid[i + 1]).toFixed(1)}` : "")).join("L");
+    svg.append(svgEl("path", { d, fill: "none", stroke: `var(${q.color})`, "stroke-width": 2 }));
+  }
+  // hover: minute readout
+  const cross = svgEl("line", { y1: m.t, y2: bottom2, stroke: "var(--ink-2)", visibility: "hidden" });
+  svg.append(cross);
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: pw, height: bottom2 - m.t, fill: "transparent" });
+  svg.append(hit);
+  hit.addEventListener("pointermove", ev => {
+    const r = svg.getBoundingClientRect();
+    const i = Math.max(0, Math.min(grid.length - 1, Math.round((ev.clientX - r.left - m.l) / pw * o.maxMin / step)));
+    cross.setAttribute("x1", x(grid[i])); cross.setAttribute("x2", x(grid[i])); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", { class: "t-head" }, `${g.name}, minute ${grid[i]}`));
+    for (const q of per) {
+      const row = el("div", { class: "t-row" }); const key = el("span", { class: "key" }); key.style.background = `var(${q.color})`;
+      row.append(key, el("b", {}, String(q.cnt[i])), el("span", {}, `${q.name.toLowerCase()} open` +
+        (q.cls !== "flat" && q.med[i] !== null ? `, median ${fmt(q.med[i])}` : "")));
+      tip.append(row);
+    }
+    showTip(ev);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+  box.append(svg);
+}
+function renderRuns(selId, cmpId) {
+  const tbl = $("runs"); tbl.replaceChildren();
+  const h = el("tr");
+  for (const [t, num] of [["Run", 0], ["Settings changed from the run before", 0], ["Trades", 1], ["Win %", 1], ["Total pts", 1], ["PF", 1], ["Max DD", 1], ["Longs", 1], ["Shorts", 1]])
+    h.append(el("th", { class: num ? "num" : "" }, t));
+  tbl.append(h);
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const r = runs[i], f = filtered(r), s = stats(f);
+    const longs = stats(f.filter(t => t[C.dir] > 0)).total, shorts = stats(f.filter(t => t[C.dir] < 0)).total;
+    const tr = el("tr", { class: "run" + (r.id === selId ? " selected" : r.id === cmpId ? " compared" : ""), tabindex: "0" });
+    const first = el("td", {}, r.time); first.append(el("div", { class: "changes" }, `${r.instrument} · ${r.chart}`));
+    tr.append(first, el("td", { class: "changes" }, changeText(i)), el("td", { class: "num" }, String(s.n)),
+      el("td", { class: "num" }, (s.winRate * 100).toFixed(1)), el("td", { class: "num" }, fmt(s.total)),
+      el("td", { class: "num" }, isFinite(s.pf) ? s.pf.toFixed(2) : "∞"), el("td", { class: "num" }, s.maxDD.toFixed(1)),
+      el("td", { class: "num" }, fmt(longs, 1)), el("td", { class: "num" }, fmt(shorts, 1)));
+    const pick = () => { $("cmpSel").value = selId; $("runSel").value = r.id; setTab("overview"); };
+    tr.addEventListener("click", pick);
+    tr.addEventListener("keydown", e => { if (e.key === "Enter") pick(); });
+    tbl.append(tr);
+  }
+}
+function renderTrades(trades) {
+  const tbl = $("trades"); tbl.replaceChildren();
+  const h = el("tr");
+  for (const [t, num] of [["#", 1], ["Type", 0], ["Side", 0], ["Entry", 0], ["Exit", 0], ["Points", 1], ["Exit reason", 0], ["Best (MFE)", 1], ["Worst (MAE)", 1], ["Minutes", 1], ["ATR at entry", 1]])
+    h.append(el("th", { class: num ? "num" : "" }, t));
+  tbl.append(h);
+  for (const t of trades) {
+    const tr = el("tr");
+    tr.append(el("td", { class: "num" }, String(t[C.id])), el("td", {}, t[C.type]), el("td", {}, t[C.dir] > 0 ? "Long" : "Short"),
+      el("td", {}, t[C.entry]), el("td", {}, t[C.exit]), el("td", { class: "num" }, fmt(t[C.pts])), el("td", {}, t[C.reason]),
+      el("td", { class: "num" }, fmt(t[C.mfe])), el("td", { class: "num" }, fmt(t[C.mae])), el("td", { class: "num" }, String(t[C.min])),
+      el("td", { class: "num" }, t[C.atr] ? t[C.atr].toFixed(2) : "–"));
+    tbl.append(tr);
+  }
+}
+
+// ---- Conditions: how trades did by the market conditions at entry ----------------------------------
+const MIN_TRADES = 20;   // buckets with fewer trades are greyed out: too few to read anything into
+const ctx = k => t => { const v = t[C[k]]; return v === null || v === undefined || !isFinite(v) ? null : v; };
+const sideOf = (k, t) => { const v = ctx(k)(t); return v === null ? null : v * t[C.dir]; };
+const CONDITIONS = [
+  { name: "MACD area at entry", explain: "Area between the MACD and its signal line since the cross, in bps of price, when the entry was decided.",
+    value: ctx("area"), digits: 1, unit: " bps" },
+  { name: "Bars since the MACD cross", explain: "Chart bars from the cross to the entry. Low: the area grew fast.",
+    value: ctx("crossage"), digits: 0, unit: " bars" },
+  { name: "Distance from the SMA in the trade's direction", explain: "Close minus SMA, in ATR. Negative: entered on the far side of the SMA (a pullback).",
+    value: t => sideOf("smadist", t), digits: 2, unit: " ATR" },
+  { name: "SMA slope in the trade's direction", explain: "How far the chart SMA moved per bar over the last SlopeBars bars, in points. Negative: the SMA was moving against the trade.",
+    value: t => sideOf("slope", t), digits: 2, unit: " pts/bar" },
+  { name: "1h and 4h SMAs agree with the trade", explain: "The 15m SMA above (long) or below (short) both the 1h and 4h SMAs.",
+    value: ctx("stack"), fixed: [["Agree", null, t => t[C.stack] === 1], ["Do not agree", null, t => t[C.stack] === 0]] },
+  { name: "Volatility: ATR at entry", explain: "Chart-bar ATR when the entry filled, in points.",
+    value: ctx("atr"), digits: 2, unit: " pts" },
+  { name: "Efficiency ratio in the trade's direction", explain: "Net move over the last ERBars bars divided by all the bar-to-bar moves: +1 price went straight the trade's way, 0 it went nowhere, -1 straight against.",
+    value: t => sideOf("er", t), fixed: [
+      ["Against (below 0)", null, t => sideOf("er", t) < 0],
+      ["Choppy (0 to 0.3)", null, t => sideOf("er", t) >= 0 && sideOf("er", t) < 0.3],
+      ["Directional (0.3 to 0.6)", null, t => sideOf("er", t) >= 0.3 && sideOf("er", t) < 0.6],
+      ["Straight (0.6 and up)", null, t => sideOf("er", t) >= 0.6]] },
+  { name: "ATR filter 1: points", explain: "The ATR of ATR filter 1 when the entry was decided, in points.",
+    value: ctx("f1pts"), digits: 2, unit: " pts" },
+  { name: "ATR filter 1: relative", explain: "That ATR divided by the long ATR (RelativeATRPeriod bars). 1 = normal, above 1 = busier than usual.",
+    value: ctx("f1rel"), digits: 2, unit: "x" },
+  { name: "ATR filter 1: NATR", explain: "That ATR as % of price: comparable across years and price levels.",
+    value: ctx("f1natr"), digits: 3, unit: "%" },
+  { name: "Bollinger width change", explain: "Bollinger width now compared with BBShrinkBars bars ago, in %. Negative: the bands narrowed.",
+    value: ctx("bbchg"), digits: 0, unit: "%" },
+  { name: "Volatility: Bollinger width", explain: "Upper minus lower Bollinger band of the chart bars, averaged over the last BBWidthBars bars, in points.",
+    value: ctx("bbw"), digits: 2, unit: " pts" },
+  { name: "Volatility compared with normal", explain: "ATR divided by its 100-bar average. Above 1: busier than usual.",
+    value: ctx("atrr"), fixed: [
+      ["Quieter than usual (below 0.8)", null, t => t[C.atrr] < 0.8],
+      ["Normal (0.8 to 1.2)", null, t => t[C.atrr] >= 0.8 && t[C.atrr] < 1.2],
+      ["Busier than usual (1.2 and up)", null, t => t[C.atrr] >= 1.2]] },
+  { name: "Time of day", explain: "Entry time, in the chart's time zone.",
+    value: t => entryDate(t).getHours(), fixed: [0, 4, 8, 12, 16, 20].map(h =>
+      [`${String(h).padStart(2, "0")}:00 to ${String(h + 4).padStart(2, "0")}:00`, null, t => Math.floor(entryDate(t).getHours() / 4) * 4 === h]) },
+  { name: "Weekday", explain: "Day of the entry.",
+    value: t => entryDate(t).getDay(), fixed: [1, 2, 3, 4, 5, 0, 6].map(d =>
+      [["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][d], null, t => entryDate(t).getDay() === d]) },
+];
+const entryDate = t => new Date(t[C.entry].replace(" ", "T"));
+// Buckets are cut on the whole filtered run, so both halves use the same edges.
+function bucketsFor(cond, trades) {
+  const vals = trades.map(cond.value);
+  if (vals.every(v => v === null)) return null;
+  let out;
+  if (cond.fixed) out = cond.fixed.map(([label, , test]) => ({ label, test: t => cond.value(t) !== null && test(t) }))
+    .filter(b => trades.some(b.test));   // e.g. no weekend rows when nothing traded then
+  else {
+    const s = vals.filter(v => v !== null).sort((a, b) => a - b);
+    if (s.length < 3 * MIN_TRADES) return null;
+    const lo = pct(s, 1 / 3), hi = pct(s, 2 / 3), f = v => v.toFixed(cond.digits) + cond.unit;
+    if (lo === hi) out = [   // most trades share one value: below / exactly / above it
+      { label: `Below ${f(lo)}`, test: t => { const v = cond.value(t); return v !== null && v < lo; } },
+      { label: `Exactly ${f(lo)}`, test: t => cond.value(t) === lo },
+      { label: `Above ${f(lo)}`, test: t => { const v = cond.value(t); return v !== null && v > lo; } },
+    ];
+    else out = [
+      { label: `Low: below ${f(lo)}`, test: t => { const v = cond.value(t); return v !== null && v < lo; } },
+      { label: `Middle: ${f(lo)} to ${f(hi)}`, test: t => { const v = cond.value(t); return v !== null && v >= lo && v < hi; } },
+      { label: `High: ${f(hi)} and up`, test: t => { const v = cond.value(t); return v !== null && v >= hi; } },
+    ];
+  }
+  const needs = cond.needs ? ctx(cond.needs) : () => 1;
+  if (trades.some(t => cond.value(t) === null && needs(t) !== null))   // e.g. before the ATR average exists
+    out.push({ label: cond.missing || "Not recorded", test: t => cond.value(t) === null && needs(t) !== null });
+  out = out.filter(b => trades.some(b.test));
+  // Nothing to compare when fewer than two buckets have enough trades (e.g. every trade has the same value).
+  const big = out.map(b => trades.filter(b.test).length).filter(n => n >= MIN_TRADES).length;
+  return big >= 2 ? out : { constant: out.map(b => `${b.label} (${trades.filter(b.test).length})`).join(", ") };
+}
+function bucketStats(trades) {
+  const n = trades.length, total = trades.reduce((a, t) => a + t[C.pts], 0);
+  return { n, total, avg: n ? total / n : 0, win: n ? trades.filter(t => t[C.pts] > 0).length / n : 0 };
+}
+function miniBar(avg, scale) {
+  const box = el("span", { class: "mini" }); box.append(el("span", { class: "zero" }));
+  const w = scale > 0 ? Math.min(1, Math.abs(avg) / scale) * 50 : 0;
+  if (w > 0) {
+    const b = el("span", { class: "bar" });
+    b.style.width = w + "%"; b.style.background = avg >= 0 ? "var(--pos)" : "var(--neg)";
+    if (avg >= 0) { b.style.left = "50%"; b.style.borderRadius = "0 3px 3px 0"; }
+    else { b.style.right = "50%"; b.style.borderRadius = "3px 0 0 3px"; }
+    box.append(b);
+  }
+  return box;
+}
+function conditionCard(cond, buckets, trades, periods, split) {
+  const card = el("div", { class: "card " + (split ? "span-12" : "span-6") });
+  card.append(el("h2", {}, cond.name), el("p", { class: "explain" }, cond.explain));
+  const perTrades = periods.map(p => trades.filter(p.keep));
+  const cells = buckets.map(b => perTrades.map(pt => ({ ...bucketStats(pt.filter(b.test)), of: pt.length })));
+  const scale = Math.max(0, ...cells.flat().filter(c => c.n >= MIN_TRADES).map(c => Math.abs(c.avg)));
+  const tbl = el("table", { class: "cond" });
+  if (split) {
+    const g = el("tr"); g.append(el("th"));
+    for (const p of periods) g.append(el("th", { class: "grp first", colspan: 3 }, p.label.replace(/^./, c => c.toUpperCase())));
+    tbl.append(g);
+  }
+  const h = el("tr"); h.append(el("th", {}, "Condition at entry"));
+  for (let i = 0; i < periods.length; i++)
+    h.append(el("th", { class: "num" + (split ? " first" : "") }, "Trades (share)"), el("th", { class: "num" }, "Win %"), el("th", { class: "num" }, "Avg points"));
+  if (!split) h.append(el("th", { class: "num" }, "Total"));
+  tbl.append(h);
+  buckets.forEach((b, bi) => {
+    const tr = el("tr"); tr.append(el("td", {}, b.label));
+    cells[bi].forEach((c, pi) => {
+      const few = c.n < MIN_TRADES ? " few" : "";
+      const nCell = el("td", { class: "num" + few + (split ? " first" : "") }, c.n ? `${c.n} (${Math.round(100 * c.n / (c.of || 1))}%)` : "0");
+      const wCell = el("td", { class: "num" + few }, c.n ? (100 * c.win).toFixed(0) + "%" : "–");
+      const aCell = el("td", { class: "num" + few });
+      if (c.n) {
+        const wrap = el("span", { class: "avgcell" }); wrap.append(miniBar(c.avg, scale), el("span", {}, fmt(c.avg)));
+        aCell.append(wrap);
+        aCell.addEventListener("pointermove", ev => {
+          tip.replaceChildren(el("div", { class: "t-head" }, b.label + (split ? " · " + periods[pi].label : "")),
+            el("div", {}, `${c.n} trades, ${(100 * c.win).toFixed(1)}% winners`),
+            el("div", {}, `average ${fmt(c.avg)} points, total ${fmt(c.total, 1)}`),
+            ...(c.n < MIN_TRADES ? [el("div", { class: "sub" }, `Fewer than ${MIN_TRADES} trades: too few to trust`)] : []));
+          showTip(ev);
+        });
+        aCell.addEventListener("pointerleave", hideTip);
+      } else aCell.textContent = "–";
+      tr.append(nCell, wCell, aCell);
+      if (!split) tr.append(el("td", { class: "num" + few }, fmt(c.total, 1)));
+    });
+    tbl.append(tr);
+  });
+  card.append(tbl);
+  return card;
+}
+// Best and worst bucket picked on the first half only, then checked on the second half,
+// which played no part in picking them. (Picking on the whole period and then checking
+// both halves says "yes" ~85% of the time for weekday or time of day even with no effect.)
+function conditionSummary(rows, trades) {
+  const [h1, h2] = periodsFor(trades, true).periods, t1 = trades.filter(h1.keep), t2 = trades.filter(h2.keep);
+  const out = [];
+  for (const { cond, buckets } of rows) {
+    const st = buckets.map(b => ({ b, ...bucketStats(t1.filter(b.test)) })).filter(q => q.n >= MIN_TRADES);
+    if (st.length < 2) continue;
+    st.sort((a, b) => b.avg - a.avg);
+    const best = st[0], worst = st[st.length - 1];
+    const b2 = bucketStats(t2.filter(best.b.test)), w2 = bucketStats(t2.filter(worst.b.test));
+    const enough = b2.n >= MIN_TRADES / 2 && w2.n >= MIN_TRADES / 2;
+    out.push({ cond, best, worst, gap1: best.avg - worst.avg, b2, w2, gap2: enough ? b2.avg - w2.avg : null });
+  }
+  out.sort((a, b) => (b.gap2 ?? -Infinity) - (a.gap2 ?? -Infinity));
+  const card = el("div", { class: "card span-12" });
+  card.append(el("h2", {}, "Does a difference from the first half carry into the second?"),
+    el("p", { class: "explain" }, `For each condition, the best and worst bucket are picked on the ${h1.label} (buckets with at least ${MIN_TRADES} trades), `
+      + `then the same two buckets are checked on the ${h2.label}, which played no part in picking them. `
+      + `With no real effect, about half of the conditions still carry over by luck, so judge by the size of the second-half gap, not the tick alone.`));
+  if (!out.length) { card.append(el("div", { class: "empty" }, "Not enough trades per bucket in the first half to compare.")); return card; }
+  const tbl = el("table", { class: "cond" });
+  const g = el("tr"); g.append(el("th"), el("th", { class: "grp first", colspan: 3 }, "Picked on the first half"),
+    el("th", { class: "grp first", colspan: 4 }, "Checked on the second half"));
+  const h = el("tr");
+  for (const [t, cls] of [["Condition", ""], ["Best bucket", "first"], ["Worst bucket", ""], ["Gap", "num"], ["Best", "num first"], ["Worst", "num"], ["Gap", "num"], ["Carried over?", ""]])
+    h.append(el("th", { class: cls }, t));
+  tbl.append(g, h);
+  const avgN = (st) => `${fmt(st.avg)} (${st.n})`;
+  for (const q of out) {
+    const tr = el("tr");
+    const held = q.gap2 === null ? el("td", { class: "sub" }, "too few trades")
+      : el("td", { class: q.gap2 > 0 ? "gap-yes" : "gap-no" }, q.gap2 > 0 ? "✓ Yes" : "✗ No");
+    tr.append(el("td", {}, q.cond.name), el("td", { class: "first" }, `${q.best.b.label}: ${avgN(q.best)}`),
+      el("td", {}, `${q.worst.b.label}: ${avgN(q.worst)}`), el("td", { class: "num" }, q.gap1.toFixed(2)),
+      el("td", { class: "num first" }, avgN(q.b2)), el("td", { class: "num" }, avgN(q.w2)),
+      el("td", { class: "num" }, q.gap2 === null ? "–" : fmt(q.gap2)), held);
+    tbl.append(tr);
+  }
+  card.append(tbl);
+  return card;
+}
+function renderConditions(run) {
+  const box = $("condPanels"); box.replaceChildren();
+  const f = filtered(run);
+  if (!f.length) { box.append(el("div", { class: "card span-12 empty" }, "No trades with these filters.")); return; }
+  const { split, periods } = periodsFor(f, $("condSplit").checked);
+  const rows = [], missing = [], constant = [];
+  for (const cond of CONDITIONS) {
+    const buckets = bucketsFor(cond, f);
+    if (!buckets) missing.push(cond.name);
+    else if (buckets.constant) constant.push(`${cond.name}: ${buckets.constant}`);
+    else rows.push({ cond, buckets });
+  }
+  box.append(conditionSummary(rows, f));
+  if (missing.length) box.append(el("div", { class: "card span-12 empty" },
+    `Not in this run: ${missing.join(", ")}. Runs exported before entry conditions were recorded lack them; run the backtest again.`));
+  if (constant.length) {
+    const c = el("div", { class: "card span-12" });
+    c.append(el("h2", {}, "Same for (nearly) every trade, so nothing to compare"),
+      el("p", { class: "explain" }, "Usually set by the entry rules themselves, not by the market."));
+    for (const line of constant) c.append(el("div", { class: "sub" }, line));
+    box.append(c);
+  }
+  for (const { cond, buckets } of rows) box.append(conditionCard(cond, buckets, f, periods, split));
+}
+
+// ---- Monte Carlo --------------------------------------------------------------------------------
+function rng(seed) {   // mulberry32: same seed gives the same simulations, so numbers don't jump
+  return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+const pct = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))))];
+function simulate(pts, nSims, method) {
+  const n = pts.length, rand = rng(12345), finals = new Float64Array(nSims), dds = new Float64Array(nSims);
+  const paths = Array.from({ length: n + 1 }, () => new Float64Array(nSims));
+  const work = Array.from(pts);
+  for (let s = 0; s < nSims; s++) {
+    if (method === "shuffle") for (let i = n - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [work[i], work[j]] = [work[j], work[i]]; }
+    let cum = 0, peak = 0, dd = 0;
+    for (let i = 0; i < n; i++) {
+      cum += method === "shuffle" ? work[i] : pts[Math.floor(rand() * n)];
+      peak = Math.max(peak, cum); dd = Math.max(dd, peak - cum);
+      paths[i + 1][s] = cum;
+    }
+    finals[s] = cum; dds[s] = dd;
+  }
+  const bands = paths.map(col => { const c = Float64Array.from(col).sort(); return [pct(c, 0.05), pct(c, 0.25), pct(c, 0.5), pct(c, 0.75), pct(c, 0.95)]; });
+  return { finals: Float64Array.from(finals).sort(), dds: Float64Array.from(dds).sort(), bands };
+}
+function renderMonteCarlo(run) {
+  const f = [...filtered(run)].sort((a, b) => a[C.exit] < b[C.exit] ? -1 : 1);
+  const pts = f.map(t => t[C.pts]);
+  const nSims = Math.max(100, Math.min(20000, Math.round(+$("mcRuns").value || 2000)));
+  const method = $("mcMethod").value;
+  $("mcExplain").textContent = method === "bootstrap"
+    ? `Each simulation draws ${pts.length} trades at random from this run's trades (a trade can be drawn more than once), so both the total and the drawdown vary. It shows how much of the result could be luck.`
+    : `Each simulation uses exactly this run's ${pts.length} trades in a random order: the total is always the same, only the path and the drawdown change.`;
+  for (const id of ["mcTiles", "mcFan", "mcFinal", "mcDD", "mcLegend"]) $(id).replaceChildren();
+  if (pts.length < 5) { $("mcFan").append(el("div", { class: "empty" }, "Need at least 5 trades for this filter.")); return; }
+  const sim = simulate(pts, nSims, method);
+  const actual = stats(f);
+  const lossShare = sim.finals.filter(v => v < 0).length / nSims;
+  const deeper = sim.dds.filter(v => v > actual.maxDD).length / nSims;
+  const tiles = [
+    method === "shuffle"
+      ? ["Chance of a deeper drawdown than the real one", (deeper * 100).toFixed(1) + "%", `${nSims} orderings of the same trades`]
+      : ["Chance of ending below 0", (lossShare * 100).toFixed(1) + "%", `${nSims} simulations`],
+    ["Median result", fmt(pct(sim.finals, 0.5)), `real: ${fmt(actual.total)}`],
+    ["Bad case (5th percentile)", fmt(pct(sim.finals, 0.05)), "1 in 20 simulations ended lower"],
+    ["Median worst drawdown", pct(sim.dds, 0.5).toFixed(2), `real: ${actual.maxDD.toFixed(2)}`],
+    ["Bad-case drawdown (95th pct.)", pct(sim.dds, 0.95).toFixed(2), "1 in 20 simulations fell further"],
+  ];
+  for (const [label, value, note] of tiles) {
+    const tile = el("div", { class: "card tile" });
+    tile.append(el("div", { class: "label" }, label), el("div", { class: "value" }, value), el("div", { class: "delta" }, note));
+    $("mcTiles").append(tile);
+  }
+  // fan chart
+  const real = [0]; f.forEach(t => real.push(real[real.length - 1] + t[C.pts]));
+  legendInto($("mcLegend"), [{ name: "Median of simulations", color: "--s1" }, { name: "Real sequence", color: "--s2" }]);
+  const box = $("mcFan"), W = box.clientWidth || 900, H = 320, m = { l: 52, r: 16, t: 10, b: 34 }, n = pts.length;
+  const lo = Math.min(0, ...sim.bands.map(b => b[0]), ...real), hi = Math.max(0, ...sim.bands.map(b => b[4]), ...real);
+  const yt = niceTicks(lo, hi, 6), y0 = Math.min(yt[0], lo), y1 = Math.max(yt[yt.length - 1], hi);
+  const x = i => m.l + i / n * (W - m.l - m.r), y = v => m.t + (1 - (v - y0) / (y1 - y0 || 1)) * (H - m.t - m.b);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": "Monte Carlo equity range" });
+  for (const v of yt) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v));
+  }
+  for (const v of niceTicks(0, n, 8)) svg.append(svgText({ x: x(v), y: H - m.b + 16, "text-anchor": "middle" }, v));
+  svg.append(svgText({ x: m.l + (W - m.l - m.r) / 2, y: H - 2, "text-anchor": "middle" }, "trade number"));
+  const area = (a, b) => "M" + sim.bands.map((q, i) => `${x(i)},${y(q[a])}`).join("L") + "L" + sim.bands.map((q, i) => `${x(i)},${y(q[b])}`).reverse().join("L") + "Z";
+  svg.append(svgEl("path", { d: area(0, 4), fill: "var(--band-outer)" }));
+  svg.append(svgEl("path", { d: area(1, 3), fill: "var(--band-inner)" }));
+  svg.append(svgEl("path", { d: "M" + sim.bands.map((q, i) => `${x(i)},${y(q[2])}`).join("L"), fill: "none", stroke: "var(--s1)", "stroke-width": 2 }));
+  svg.append(svgEl("path", { d: "M" + real.map((v, i) => `${x(i)},${y(v)}`).join("L"), fill: "none", stroke: "var(--s2)", "stroke-width": 2 }));
+  const cross = svgEl("line", { y1: m.t, y2: H - m.b, stroke: "var(--ink-2)", visibility: "hidden" }); svg.append(cross);
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }); svg.append(hit);
+  hit.addEventListener("pointermove", ev => {
+    const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n, Math.round((ev.clientX - r.left - m.l) / (W - m.l - m.r) * n)));
+    cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
+    const q = sim.bands[i];
+    tip.replaceChildren(el("div", { class: "t-head" }, `After trade ${i}`));
+    for (const [label, v, color] of [["real", real[i], "--s2"], ["median", q[2], "--s1"], ["middle 50%", null, null], ["middle 90%", null, null]]) {
+      const row = el("div", { class: "t-row" });
+      if (color) { const key = el("span", { class: "key" }); key.style.background = `var(${color})`; row.append(key, el("b", {}, fmt(v)), el("span", {}, label)); }
+      else row.append(el("b", {}, label === "middle 50%" ? `${fmt(q[1])} to ${fmt(q[3])}` : `${fmt(q[0])} to ${fmt(q[4])}`), el("span", {}, label));
+      tip.append(row);
+    }
+    showTip(ev);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+  box.append(svg);
+  histogram($("mcFinal"), sim.finals, [{ v: 0, label: "0" }, { v: actual.total, label: "real" }, { v: pct(sim.finals, 0.05), label: "5%" }], "total points");
+  histogram($("mcDD"), sim.dds, [{ v: actual.maxDD, label: "real" }, { v: pct(sim.dds, 0.95), label: "95%" }], "worst drawdown (points)");
+}
+function histogram(box, sorted, refs, xTitle) {
+  const W = box.clientWidth || 600, H = 240, m = { l: 44, r: 16, t: 18, b: 34 };
+  // axis covers the middle 99% of simulations; the rare extremes fall into the edge bars
+  const lo = Math.min(pct(sorted, 0.005), ...refs.map(r => r.v)), hi = Math.max(pct(sorted, 0.995), ...refs.map(r => r.v));
+  const xt = niceTicks(lo, hi, 6), x0 = Math.min(xt[0], lo), x1 = Math.max(xt[xt.length - 1], hi);
+  const nb = 40, bw = (x1 - x0) / nb || 1, counts = new Array(nb).fill(0);
+  for (const v of sorted) counts[Math.max(0, Math.min(nb - 1, Math.floor((v - x0) / bw)))]++;
+  const cmax = Math.max(...counts);
+  const x = v => m.l + (v - x0) / (x1 - x0 || 1) * (W - m.l - m.r), y = c => m.t + (1 - c / cmax) * (H - m.t - m.b);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": xTitle });
+  svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, stroke: "var(--axis)" }));
+  for (const v of xt) svg.append(svgText({ x: x(v), y: H - m.b + 16, "text-anchor": "middle" }, v));
+  svg.append(svgText({ x: m.l + (W - m.l - m.r) / 2, y: H - 2, "text-anchor": "middle" }, xTitle));
+  svg.append(svgText({ x: m.l - 8, y: m.t + 4, "text-anchor": "end" }, (cmax / sorted.length * 100).toFixed(0) + "%"));
+  counts.forEach((c, i) => {
+    if (!c) return;
+    const a = x(x0 + i * bw) + 1, b = x(x0 + (i + 1) * bw) - 1;
+    const rect = svgEl("rect", { x: a, y: y(c), width: Math.max(1, b - a), height: H - m.b - y(c), rx: 2, fill: "var(--s1)", "fill-opacity": 0.85 });
+    rect.addEventListener("pointermove", ev => {
+      tip.replaceChildren(el("div", { class: "t-head" }, `${fmt(x0 + i * bw, 1)} to ${fmt(x0 + (i + 1) * bw, 1)}`),
+        el("div", {}, `${(c / sorted.length * 100).toFixed(1)}% of simulations`));
+      showTip(ev);
+    });
+    rect.addEventListener("pointerleave", hideTip);
+    svg.append(rect);
+  });
+  for (const r of refs) refLine(svg, x(r.v), m.t - 10, H - m.b, r.label, W - m.r);
+  box.replaceChildren(svg);
+}
+
+// ---- tabs and wiring -------------------------------------------------------------------------
+const TABS = ["overview", "excursion", "paths", "conditions", "runs", "montecarlo", "trades"];
+let activeTab = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
+function setTab(name) {
+  activeTab = name;
+  history.replaceState(null, "", "#" + name);
+  for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
+  for (const t of TABS) $("tab-" + t).hidden = t !== name;
+  render();
+}
+function fillSelects() {
+  const runSel = $("runSel"), cmpSel = $("cmpSel");
+  cmpSel.append(el("option", { value: "" }, "None"));
+  for (let i = runs.length - 1; i >= 0; i--) {
+    runSel.append(el("option", { value: runs[i].id }, runLabel(runs[i], i)));
+    cmpSel.append(el("option", { value: runs[i].id }, runLabel(runs[i], i)));
+  }
+  runSel.value = runs[runs.length - 1].id;
+  cmpSel.value = runs.length > 1 ? runs[runs.length - 2].id : "";
+}
+function render() {   // only the visible tab is drawn (charts need its width)
+  hideTip();
+  const run = runs[runIndex($("runSel").value)];
+  const cmpRaw = $("cmpSel").value ? runs[runIndex($("cmpSel").value)] : null;
+  const cmp = cmpRaw && cmpRaw !== run ? cmpRaw : null;
+  const f = filtered(run);
+  if (activeTab === "overview") {
+    renderTiles(stats(f), cmp ? stats(filtered(cmp)) : null);
+    const series = [{ name: "Selected: " + run.time, color: "--s1", points: equitySeries(f) }];
+    if (cmp) series.push({ name: "Comparison: " + cmp.time, color: "--s2", points: equitySeries(filtered(cmp)) });
+    renderEquity(series);
+    renderDiff(run, cmp);
+    renderReasons(f);
+    renderSides(run);
+  } else if (activeTab === "excursion") renderExcursion(run, cmp);
+  else if (activeTab === "paths") renderPaths(run);
+  else if (activeTab === "conditions") renderConditions(run);
+  else if (activeTab === "runs") renderRuns(run.id, cmp ? cmp.id : null);
+  else if (activeTab === "montecarlo") renderMonteCarlo(run);
+  else if (activeTab === "trades") renderTrades(f);
+}
+$("generated").textContent = `${runs.length} runs · updated ${DATA.generated} · ${runs[runs.length - 1].instrument}`;
+fillSelects();
+for (const type of [...new Set(runs.flatMap(r => r.trades.map(t => t[C.type])))].sort())
+  $("typeSel").append(el("option", {}, type));
+for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
+$("tabs").addEventListener("keydown", e => {   // arrow keys move between tabs
+  if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+  const i = (TABS.indexOf(activeTab) + (e.key === "ArrowRight" ? 1 : -1) + TABS.length) % TABS.length;
+  setTab(TABS[i]); document.querySelector(`#tabs button[data-tab="${TABS[i]}"]`).focus();
+});
+for (const id of ["runSel", "cmpSel", "typeSel", "sideSel"]) $(id).addEventListener("change", render);
+$("pathsForm").addEventListener("submit", e => { e.preventDefault(); render(); });
+const SPLITS = ["pathSplit", "excSplit", "condSplit"];   // one setting, shown on three tabs
+for (const a of SPLITS)
+  $(a).addEventListener("change", () => { for (const b of SPLITS) $(b).checked = $(a).checked; render(); });
+$("condForm").addEventListener("submit", e => e.preventDefault());
+$("excForm").addEventListener("submit", e => { e.preventDefault(); render(); });
+$("excUnits").addEventListener("change", render);
+$("mcForm").addEventListener("submit", e => { e.preventDefault(); render(); });
+let resizeTimer; addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 150); });
+setTab(activeTab);
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    main()
