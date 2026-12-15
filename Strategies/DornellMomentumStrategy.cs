@@ -77,9 +77,9 @@ namespace NinjaTrader.NinjaScript.Strategies
     //     close of the bar that triggered the entry, valid for EntryPullbackBars chart bars. Not
     //     filled by then: cancelled, no trade (label "no pullback").
     //   Long and short trades can each be switched off.
-    //   Entry time block (all entries; NoEntryFrom = NoEntryTo = off): no entry decided on a chart
-    //     bar closing from NoEntryFrom up to (not including) NoEntryTo, chart time, HHMM; may span
-    //     midnight (e.g. 2200 to 0100).
+    //   Entry hours (all entries; EntryFrom = EntryTo = always): entries only when decided on a chart
+    //     bar closing from EntryFrom up to (not including) EntryTo, chart time, HHMM; may span
+    //     midnight (e.g. 2200 to 0100). Open trades are not affected.
     //   SMA filter (all entries): long only when the 15m SMA is above the 1h SMA and/or the 4h SMA,
     //     short only when it is below.
     //   SMA duration filter (all entries; 1h and 4h each 0 = off): no long when the 15m SMA has been
@@ -184,9 +184,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         private int ctxAgainst1h = -1, ctxAgainst4h = -1;
         private int ctx3mRise = -1;                     // 3m histogram: bars in a row rising in the trade's direction
         private bool ctx3mSide;                         // 3m histogram on the trade's side of zero
+        // Higher-timeframe structure at entry, in ATR and signed so + = in the trade's favour.
+        private double ctx15v1h, ctx15v4h, ctxClose1h, ctxClose4h, ctxSlope1h, ctxSlope4h, ctxRange1d;
         // Written to Parameters.csv so the dashboard shows when trading logic changed between
         // runs. Change it whenever entries, exits or the momentum signal change.
-        private const string CodeVersion = "2026-12-15 v2 start window";
+        private const string CodeVersion = "2026-12-15 v2 1h rising";
 
         protected override void OnStateChange()
         {
@@ -223,10 +225,10 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ATRFilterPeriod = 10; MinNATR = MaxNATR = 0;
                 ATRFilter2Period = 4; MinNATR2 = MaxNATR2 = 0;
                 ATRFilter2Windows = 1; ATRFilter2Interval = 1;
-                AreaSMA1h = AreaSMA4h = false;
+                AreaSMA1h = AreaSMA4h = AreaSMA1hRising = false;
                 SMA1hMaxBars = SMA4hMaxBars = 0;
                 EnableMacd3mTiming = false; Macd3mDipBars = 2; Macd3mValidBars = 2;
-                AreaEntryMinArea = 0; NoEntryFrom = NoEntryTo = 0;
+                AreaEntryMinArea = 0; EntryFrom = EntryTo = 0;
                 TimeExitMinutes = 90;
                 TimeExitMinNATR = 0.1;
                 HistExitPct = 0;
@@ -590,14 +592,14 @@ namespace NinjaTrader.NinjaScript.Strategies
             StartEntry(m.State, m, m.Entry);
         }
 
-        // Entry time block: the chart bar's close time (chart time zone) in [NoEntryFrom, NoEntryTo),
+        // Entry hours: the chart bar's close time (chart time zone) must be in [EntryFrom, EntryTo),
         // which may span midnight. Returns why an entry is rejected, or null.
         private string TimeRejection()
         {
-            if (NoEntryFrom == NoEntryTo) return null;
+            if (EntryFrom == EntryTo) return null;
             int t = Times[0][0].Hour * 100 + Times[0][0].Minute;
-            bool blocked = NoEntryFrom < NoEntryTo ? t >= NoEntryFrom && t < NoEntryTo : t >= NoEntryFrom || t < NoEntryTo;
-            return blocked ? "time" : null;
+            bool allowed = EntryFrom < EntryTo ? t >= EntryFrom && t < EntryTo : t >= EntryFrom || t < EntryTo;
+            return allowed ? null : "time";
         }
 
         // Longs and shorts can each be switched off; those entries are skipped without a label.
@@ -609,7 +611,15 @@ namespace NinjaTrader.NinjaScript.Strategies
         // of the entry decision comes after it, so there the previous bar's value is used.
         private string SMARejection(int direction)
         {
-            return SMACheck(direction, AreaSMA1h, AreaSMA4h) ?? SMADurationCheck(direction);
+            string r = SMACheck(direction, AreaSMA1h, false);
+            if (r == "1h SMA" && AreaSMA1hRising && SMA1hRising(direction)) r = null;
+            return r ?? SMACheck(direction, false, AreaSMA4h) ?? SMADurationCheck(direction);
+        }
+
+        // The last completed 1h SMA is higher (long) / lower (short) than the one before it.
+        private bool SMA1hRising(int direction)
+        {
+            return CurrentBars[2] >= SMA1hPeriod && direction * (tfSma[2][0] - tfSma[2][1]) > 0;
         }
 
         // At each 15m bar close: how many 15m bars in a row the 15m SMA has been below / above the
@@ -943,6 +953,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             ctxAgainst1h = ctxAgainst4h = -1;
             ctx3mRise = -1;
             ctx3mSide = false;
+            ctx15v1h = ctx15v4h = ctxClose1h = ctxClose4h = ctxSlope1h = ctxSlope4h = ctxRange1d = double.NaN;
         }
 
         // The first entry fill starts the trade clock.
@@ -1022,6 +1033,24 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ? (tfSma[0][0] - tfSma[0][SlopeBars]) / SlopeBars : double.NaN;
             ctxNatr1 = CurrentBars[0] >= ATRFilterPeriod ? NATR(natr1Atr, 0) : double.NaN;
             ctxNatr2 = CurrentBars[0] >= ATRFilter2Period ? NATR(natr2Atr, 0) : double.NaN;
+            bool ok15 = CurrentBars[1] >= SMA15mPeriod - 1;
+            bool ok1h = CurrentBars[2] >= SMA1hPeriod, ok4h = CurrentBars[3] >= SMA4hPeriod;
+            double c = Closes[0][0];
+            ctx15v1h = a > 0 && ok15 && ok1h ? direction * (tfSma[1][0] - tfSma[2][0]) / a : double.NaN;
+            ctx15v4h = a > 0 && ok15 && ok4h ? direction * (tfSma[1][0] - tfSma[3][0]) / a : double.NaN;
+            ctxClose1h = a > 0 && ok1h ? direction * (c - tfSma[2][0]) / a : double.NaN;
+            ctxClose4h = a > 0 && ok4h ? direction * (c - tfSma[3][0]) / a : double.NaN;
+            ctxSlope1h = a > 0 && ok1h ? direction * (tfSma[2][0] - tfSma[2][1]) / a : double.NaN;
+            ctxSlope4h = a > 0 && ok4h ? direction * (tfSma[3][0] - tfSma[3][1]) / a : double.NaN;
+            // Where the close sits in the range of the last 96 chart bars (1 day on 15m): 1 = at the
+            // high for a long (at the low for a short), 0 = the other end.
+            if (CurrentBars[0] >= 96)
+            {
+                double hi = Highs[0][0], lo = Lows[0][0];
+                for (int i = 1; i < 96; i++) { hi = Math.Max(hi, Highs[0][i]); lo = Math.Min(lo, Lows[0][i]); }
+                double pos = hi > lo ? (c - lo) / (hi - lo) : 0.5;
+                ctxRange1d = direction > 0 ? pos : 1 - pos;
+            }
         }
 
         private void ExportOpen()
@@ -1036,7 +1065,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 exportRunFolder = folder;
                 exportTradeCount = 0;
                 exportTrades = ExportFile(folder, "Trades",
-                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,contracts,atr_entry,area_atr_pct,bars_since_cross,sma_dist_atr,sma_stack,atr_ratio,sma_slope_pts,atr_f1_natr,atr_f2_natr,sma_against_1h_bars,sma_against_4h_bars,macd3m_on_side,macd3m_rise_bars");
+                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,contracts,atr_entry,area_atr_pct,bars_since_cross,sma_dist_atr,sma_stack,atr_ratio,sma_slope_pts,atr_f1_natr,atr_f2_natr,sma_against_1h_bars,sma_against_4h_bars,macd3m_on_side,macd3m_rise_bars,sma15_1h_atr,sma15_4h_atr,close_1h_atr,close_4h_atr,slope_1h_atr,slope_4h_atr,range_1d_pos");
                 exportPaths = ExportFile(folder, "TradePaths",
                     "trade_id,time,bar,open,high,low,close,close_points,bar_best_points,bar_worst_points,mfe_points,mae_points");
                 using (StreamWriter parameters = ExportFile(folder, "Parameters", "parameter,value"))
@@ -1095,7 +1124,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     points * exportEntryQty * Instrument.MasterInstrument.PointValue,
                     Math.Max(exportMfe, points), Math.Min(exportMae, points),
                     (exportExitTime - entryTime).TotalMinutes, exportBars, (int)exportEntryQty, exportEntryAtr,
-                    ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxStack, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2, ctxAgainst1h, ctxAgainst4h, ctx3mSide, ctx3mRise);
+                    ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxStack, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2, ctxAgainst1h, ctxAgainst4h, ctx3mSide, ctx3mRise,
+                    ctx15v1h, ctx15v4h, ctxClose1h, ctxClose4h, ctxSlope1h, ctxSlope4h, ctxRange1d);
                 exportTradeCount++;
             });
         }
@@ -1348,13 +1378,13 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         [NinjaScriptProperty]
         [Range(0, 2359)]
-        [Display(Name = "Entry time block: no entries from (HHMM, chart time)", Description = "All entries. Same value in from and to = off. May span midnight, e.g. 2200 to 0100.", GroupName = "04 - Entries", Order = 16)]
-        public int NoEntryFrom { get; set; }
+        [Display(Name = "Entry hours: entries allowed from (HHMM, chart time)", Description = "All entries, decided on the chart bar closing at or after this time. Same value in from and to = any time. May span midnight, e.g. 2200 to 0100. Open trades are not affected.", GroupName = "04 - Entries", Order = 16)]
+        public int EntryFrom { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 2359)]
-        [Display(Name = "Entry time block: until (HHMM, not including)", GroupName = "04 - Entries", Order = 17)]
-        public int NoEntryTo { get; set; }
+        [Display(Name = "Entry hours: until (HHMM, not including)", Description = "E.g. 1300 to 2100: entries filled from 13:01 to 21:00.", GroupName = "04 - Entries", Order = 17)]
+        public int EntryTo { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
@@ -1401,17 +1431,21 @@ namespace NinjaTrader.NinjaScript.Strategies
         public bool AreaSMA1h { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Entries: 15m SMA above (long) / below (short) the 4h SMA", GroupName = "06 - SMA filter", Order = 1)]
+        [Display(Name = "...or the 1h SMA rising (long) / falling (short)", Description = "With the 1h SMA filter on: also allow the entry when the last completed 1h SMA is higher (long) / lower (short) than the one before.", GroupName = "06 - SMA filter", Order = 1)]
+        public bool AreaSMA1hRising { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Entries: 15m SMA above (long) / below (short) the 4h SMA", GroupName = "06 - SMA filter", Order = 2)]
         public bool AreaSMA4h { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 10000)]
-        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 1h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 1h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 2)]
+        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 1h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 1h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 3)]
         public int SMA1hMaxBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 10000)]
-        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 4h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 4h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 3)]
+        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 4h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 4h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 4)]
         public int SMA4hMaxBars { get; set; }
 
 
