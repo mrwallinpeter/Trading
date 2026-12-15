@@ -1,6 +1,6 @@
 // Optimizer fitness for DornellMomentumStrategy: ranks by net profit or profit factor
 // (setting "Rank by"), but only combinations that pass the limits in the strategy's
-// settings group "16 - Optimizer limits": R squared at least OptMinR2, probability at most
+// settings group "11 - Optimizer limits": R squared at least OptMinR2, probability at most
 // OptMaxProbability % (NinjaTrader's Probability: lower = the result is less likely chance)
 // and at least OptMinTrades trades. A combination that fails gets -1,000,000 + its value,
 // so it sorts below every passing one. With another strategy it uses the default limits.

@@ -18,167 +18,182 @@ using NinjaTrader.NinjaScript.DrawingTools;
 
 namespace NinjaTrader.NinjaScript.Strategies
 {
-    // Stop loss: fixed points, x ATR at entry, or exit when the momentum ends (no stop order).
-    public enum DornellStopType { Points, ATR, MomentumEnd, NATR }
-
     // What the optimizer fitness "Dornell: best within limits" ranks by.
     public enum DornellOptimizeTarget { NetProfit, ProfitFactor }
 
-    // Unit of an ATR filter: points; Relative = ATR / ATR over RelativeATRPeriod bars (1 = normal);
-    // NATR = ATR / close x 100, in % of price.
-    public enum DornellATRUnit { Points, Relative, NATR }
-
-    // DornellMomentumStrategy: trades momentum measured with MACDs of the chart bars.
+    // DornellMomentumStrategy, version 2 (rebuilt 2026-12-14). Version 1 is kept in
+    // Archive/DornellMomentum_v1_2026-12-14.
     //
-    // Momentum (known at each bar close) is measured separately, with the same rules, for three
-    // MACDs: the main MACD (lengths in the settings; shown as background shading), 10/72/10 and
-    // 20/144/20. Each MACD has its own start area (AreaStart) and fade (AreaHalfLife):
-    //   area     = sum of MACD histogram / Close x 10000 over the chart bars since the
-    //              histogram last crossed zero, in basis points (0.01%) of price
-    //   Optional (AreaInATR): histogram / ATR x 100 instead, so the area is in % of the ATR over
-    //   AreaATRPeriod chart bars and adjusts to volatility. All area settings are then in % of ATR.
-    //   Fade: n bars after the cross a bar counts 0.5^(n / AreaHalfLife), so early bars
-    //   count most (0 = off, all bars count fully).
-    //   Deduct (AreaDeduct): a bar whose histogram is smaller than the bar before is
-    //   subtracted instead of added.
-    //   Momentum starts once the area since the cross reaches AreaStart: up after a cross
-    //   above zero, down after a cross below. Each cross can start momentum once.
-    //   Momentum ends on whichever comes first (the first three: 0 = off):
-    //     a bar closes more than EndStopATR x ATR behind the best price since the start
-    //       (the ATR is fixed at its value at the start); with EndStopNATR above 0 instead
-    //       more than EndStopNATR % of the close at the start (the NATR stop);
-    //     the area shrinks from above to below EndBelow;
-    //     the histogram is at most EndHist % of its largest bar since the cross;
-    //     the histogram crosses to the other side of zero, whatever the area.
-    //   The end of momentum closes an open trade only when StopType is MomentumEnd.
-    //   The indicator DornellPPOMACD shows the main MACD's signal; keep the rules identical.
+    // Momentum (known at each chart-bar close) is measured separately, with the same rules, for
+    // three MACDs of the chart bars: the main MACD (lengths in the settings; shown as background
+    // shading), 10/72/10 and 20/144/20. Each MACD has its own start area and fade.
+    //   area = sum of MACD histogram / ATR(AreaATRPeriod) x 100 over the chart bars since the
+    //          histogram last crossed zero, in % of ATR.
+    //   Fade: n bars after the cross a bar counts 0.5^(n / half-life), so early bars count most
+    //   (0 = off, all bars count fully).
+    //   Deduct (AreaDeduct): a bar whose histogram is smaller than the bar before is subtracted
+    //   instead of added.
+    //   Momentum starts once the area since the cross reaches the MACD's start area: up after a
+    //   cross above zero, down after a cross below. Each cross can start momentum once.
+    //   Momentum ends when the histogram is at most EndHist % of its largest bar since the cross
+    //   (then not again until the next cross), and always when the histogram crosses zero.
+    //   Optional (AreaFromTurn): the area is measured from the last low instead of zero. Long side:
+    //   the zero line is the lowest histogram bar of the latest stretch below zero, so the area
+    //   starts when the histogram turns up, even below zero, and keeps counting through the zero
+    //   cross. A new low, or a new stretch below zero, moves the line and resets the area to 0.
+    //   Short side the mirror (the highest bar of the latest stretch above zero). Momentum then
+    //   ends when that side's line resets, when the other side's momentum starts, or by EndHist as
+    //   usual: measured on the real histogram once it is on the momentum's side of zero (largest
+    //   bar since the real zero cross).
+    //   The indicator DornellPPOMACD shows the main MACD's signal with AreaInATR on and its other
+    //   end rules off (EndStopATR 0, EndStopNATR 0, EndBelow 0); keep the rules identical.
     //
-    // Entries (filled at the next 1m bar open; one position at a time):
-    //   Area entry (one per MACD, each can be switched on): once per momentum start, in its
-    //     direction, on the first chart-bar close at least AreaEntryDelayBars bars after the
-    //     start, when flat. If several are due on the same bar, the faster MACD's is taken.
-    //   Cross entry: long when the 15m MACD histogram crosses above zero, short when it
-    //     crosses below, checked when each 15m bar closes.
-    //   SMA filter (set separately for each entry, against the 1h SMA, the 4h SMA or both):
-    //     long only when the 15m SMA is above, short only when it is below. A filtered area
-    //     entry is skipped, not delayed.
-    //   MACD area filter (set separately for each entry): the area of other MACDs must be in the
-    //     entry's direction and at least that MACD's start area at that moment. A filtered
-    //     area entry is skipped, not delayed.
-    //   ATR filters 1 and 2 (all entries): no entry when the chart ATR is below the filter's
-    //     minimum or above its maximum (0 = off), in the filter's unit: points, relative (ATR /
-    //     ATR over RelativeATRPeriod bars, 1 = normal) or NATR (ATR / close x 100, % of price). Each filter has its own ATR length;
-    //     both must pass. A filtered area entry is skipped, not delayed.
-    //   Bollinger width filter (all entries): no entry when the Bollinger(BBPeriod, BBStdDev)
-    //     upper minus lower band, averaged over the last BBWidthBars chart bars, in points, is
-    //     below MinBBWidth or above MaxBBWidth (0 = off).
-    //   Bollinger shrink filter (all entries): no entry when the Bollinger width (upper minus
-    //     lower band, same bands) is more than MaxBBShrinkPct % smaller than BBShrinkBars bars ago
-    //     (0 = off).
-    //   With ATR1OrBB on and both ATR filter 1 and the Bollinger width filter on, an entry needs
-    //   only one of the two to pass; ATR filter 2 must still pass.
-    //   Efficiency ratio filter (all entries): no entry when the efficiency ratio over ERBars
-    //     chart bars, either direction, is above MaxER (0 = off): the net close-to-close move
-    //     divided by the sum of all close-to-close moves, 0 = no net move, 1 = a straight line.
-    //     Filter 2 can look back: it checks its ATR in ATRFilter2Windows windows, the first at
-    //     the last closed chart bar and each next one ATRFilter2Interval bars further back
-    //     (4 windows, interval 2 = 0, 2, 4 and 6 bars back). Every window must pass.
-    // Exits (the same for all entries, managed on 1m bar closes; each can be switched off):
-    //   stop loss     StopType Points: StopPoints from the entry price;
-    //                 ATR: StopATR x the chart ATR (over StopATRPeriod bars) at entry from the
-    //                 entry price;
-    //                 NATR: StopNATR % of the entry price from the entry price (points that
-    //                 scale with the price level: 0.2 = 14 points at 7000, 9 points at 4500);
-    //                 MomentumEnd: no stop order; exit at market when momentum in the trade's
-    //                 direction ends, or the MACD crosses against the trade, at a chart-bar
-    //                 close (the MACD of the trade's entry; the main MACD for a cross entry).
-    //                 Optional (HoldOnMidArea, HoldOnSlowArea): the trade is then held while the
-    //                 momentum of a slower MACD (10/72/10, then 20/144/20) is still active in its
-    //                 direction; it exits once that momentum has ended too (ATR stop, EndBelow,
-    //                 EndHist or a cross). Checked at each chart-bar close. It stays active after T1 and T2;
-    //   target 1      once the best price reaches +Target1Points, the stop moves to
-    //                 Target1Points - Target1StopBelow from entry;
-    //   target 2      once the best price reaches +Target2Points, the stop trails
-    //                 TrailATR x chart ATR behind the best price (it never moves back);
+    // Entries (one position at a time; the order goes to the 1m series and fills at the next 1m
+    // bar open):
+    //   Area entry (one per MACD, each can be switched on): once per momentum, in its direction,
+    //     on the first chart-bar close from its start on which the strategy is flat. If several
+    //     are due on the same bar, the faster MACD's is taken. A start area of 0 starts the momentum
+    //     on the zero-cross bar itself. Start window (AreaStartMaxBars, 0 = off): the start area
+    //     must be reached within that many chart bars of the cross (1 = on the cross bar; with
+    //     AreaFromTurn: of the low/high), otherwise that stretch has no momentum (label
+    //     "area x/start in n bars"). Minimum entry area (AreaEntryMinArea,
+    //     0 = off): when the area on that bar is below it, that momentum is skipped (label
+    //     "area x<min"), so only momentum that passes the start with a strong bar is traded.
+    //   ROC entry (main MACD, on or off; an alternative or an addition to the area entries):
+    //     after each zero cross of the main MACD histogram, at each chart-bar close from the bar
+    //     after the cross up to RocWindowBars bars after it: enter in the cross's direction when
+    //     price moved at least RocMinPct % of price in that direction over the last RocBars bars
+    //     ((close - close RocBars bars ago) / close RocBars bars ago x 100). Once per cross; while
+    //     in a trade it keeps checking until the window ends.
+    //   3m MACD timing (all entries, on or off): an entry that passed its filters is not sent at
+    //     once. At each 3m bar close it waits for a turn of the histogram of the MACD of 3-minute
+    //     bars (main MACD lengths). Long: the histogram crosses above 0, or it is above 0, has
+    //     fallen for at least Macd3mDipBars bars in a row and now rises. Short the mirror. Then it
+    //     enters (at market, or with the pullback entry from that 3m close). Not within
+    //     Macd3mValidBars chart bars: no trade (label "no 3m").
+    //     No other entry is taken while it waits.
+    //   Pullback entry (all entries; EntryPullbackATR 0 = at market): instead of a market order, a
+    //     limit order EntryPullbackATR x ATR(14) of the chart bars below (long) / above (short) the
+    //     close of the bar that triggered the entry, valid for EntryPullbackBars chart bars. Not
+    //     filled by then: cancelled, no trade (label "no pullback").
+    //   Long and short trades can each be switched off.
+    //   Entry time block (all entries; NoEntryFrom = NoEntryTo = off): no entry decided on a chart
+    //     bar closing from NoEntryFrom up to (not including) NoEntryTo, chart time, HHMM; may span
+    //     midnight (e.g. 2200 to 0100).
+    //   SMA filter (all entries): long only when the 15m SMA is above the 1h SMA and/or the 4h SMA,
+    //     short only when it is below.
+    //   SMA duration filter (all entries; 1h and 4h each 0 = off): no long when the 15m SMA has been
+    //     below the 1h (4h) SMA for more than SMA1hMaxBars (SMA4hMaxBars) 15m bars in a row; no
+    //     short when it has been above for that long. A short dip to the wrong side is allowed.
+    //   NATR filters 1 and 2: no entry when NATR = ATR / close x 100 (% of price) of the chart
+    //     bars, each filter with its own ATR length, is below its minimum or above its maximum
+    //     (0 = off). Filter 2 can look back: it checks ATRFilter2Windows windows, the first at the
+    //     last closed chart bar and each next one ATRFilter2Interval bars further back (4 windows,
+    //     interval 2 = 0, 2, 4 and 6 bars back). Every window must pass.
+    //   A filtered entry is skipped for that momentum, not delayed.
+    //   Chart labels ("Show rejected entries"): a rejected entry is labelled with the filter that
+    //   stopped it. Each stretch between two zero crosses of a MACD whose entry is on (and whose
+    //   direction is on) that had no entry and no rejection gets a label at its last bar:
+    //   "area 22/30" (the area peaked at 22, below the start area 30) or "in trade".
+    // Exits (market exits, filled at the next 1m open; the first one due is taken):
+    //   time exit       (TimeExitMinutes, 0 = off) once TimeExitMinutes have passed since the
+    //                   entry fill, if the best move since entry (1m highs/lows) has not reached
+    //                   TimeExitMinNATR % of the entry price (0 = exit regardless); checked on 1m
+    //                   bar closes. A trade that reached it is not time-exited;
+    //   histogram exit  (HistExitPct, 0 = off) at a chart-bar close, when the histogram of the
+    //                   trade's MACD, on the trade's side of zero, is at most HistExitPct % of its
+    //                   largest bar since the real zero cross, or has crossed zero against the
+    //                   trade (only after it has been on the trade's side during the trade, so a
+    //                   trade entered below zero with AreaFromTurn is not exited before the cross);
     //   partial sales 1 and 2   sell Partial1Percent / Partial2Percent of the contracts with a
-    //                 limit order Partial1Points / Partial2Points in profit (0 % = off), rounded
-    //                 to whole contracts (a half rounds down). The stop covers what is left;
-    //   time exit     if the best move since entry has not reached +TimeExitMinPoints
-    //                 after TimeExitMinutes, exit at market (checked in every phase);
+    //                   limit order Partial1NATR / Partial2NATR % of the entry price in profit
+    //                   (0 % = off; e.g. 0.17 = 12 points at 7050), the price rounded to the
+    //                   tick and the quantity to whole contracts (a half rounds down), placed
+    //                   when the entry has filled;
+    //                   the other exits close what is left;
+    //   stop loss       (StopNATR, 0 = off) a stop order on the 1m series StopNATR % of the entry
+    //                   price against the trade (e.g. 0.3 = 21 points at 7050), placed on the
+    //                   entry fill; after a partial sale it covers only the contracts left; it
+    //                   is cancelled when another exit closes the trade;
     //   session close.
-    // The stop is a real stop order on the 1m series, moved at T1 and while trailing, so
-    // backtests check it every minute. A stop that would already be through the market
-    // is replaced by a market exit.
     //
     // Research export (optional, off by default): writes a folder per run with
-    //   Trades.csv      one row per closed trade (entry, exit, points, MFE/MAE, exit reason);
-    //   TradePaths.csv  one row per 1m bar while in a trade (open P&L, excursions, stop);
+    //   Trades.csv      one row per closed trade (entry, exit, points, MFE/MAE, exit reason) and
+    //                   the market conditions when the entry was decided;
+    //   TradePaths.csv  one row per 1m bar while in a trade (open P&L, excursions);
     //   Parameters.csv  the settings used.
-    //   Trades.csv also has the market conditions when the entry was decided, among them
-    //   sma_slope_pts: (chart SMA now - chart SMA SlopeBars bars ago) / SlopeBars, points per bar;
-    //   bb_width_pts: the Bollinger width of the Bollinger width filter, in points;
-    //   bb_width_change_pct: Bollinger width now vs BBShrinkBars bars ago, in %;
-    //   efficiency_ratio: the efficiency ratio of the filter, signed: +1 price went straight up,
-    //   -1 straight down, 0 no net move.
     // Dropbox/Trading/NinjaTrader/Testscripts/Dornell_Trade_Paths.py plots the paths; with
     // "Make trade-path chart when done" on, the strategy runs it on its own export when the
-    // backtest ends (State.Terminated) and the PNG opens in the default image viewer.
+    // backtest ends (State.Terminated), which also rebuilds the dashboard.
     public class DornellMomentumStrategy : Strategy
     {
-        private ATR atr;
-        private ATR atrStop;                // ATR of the stop loss (StopType ATR), with its own length
-        private ATR atrLong;                // long ATR for the relative unit of the ATR filters
-        private ATR atrFilter, atrFilter2;  // ATRs of the two entry filters, each with its own length
-        private SMA[] tfSma;                // chart bars, 15m, 1h, 4h
-        private ATR areaAtr;                // ATR the area is measured in (AreaInATR)
-        private MacdArea areaMain, areaMid, areaSlow;   // main MACD, 10/72/10 and 20/144/20
-        private MACD macd15;                // MACD of the 15m bars, for the cross entry
-        private double macdHist = double.NaN;
-        private bool valid;
+        private const int MinuteSeries = 4;         // BarsArray[4]: orders and the time exit
+        private const int ResearchATRPeriod = 14;   // ATR of the research export (atr_entry etc.)
 
-        // Trade management (reset when the position goes flat).
-        private const int MinuteSeries = 4;
+        private ATR areaAtr;                // ATR the area is measured in
+        private ATR natr1Atr, natr2Atr;     // ATRs of the two NATR filters, each with its own length
+        private ATR atr;                    // research export only
+        private SMA atrAverage;             // 100-bar average of that ATR, research export only
+        private SMA[] tfSma;                // chart bars, 15m, 1h, 4h
+        private const int Series3m = 5;     // BarsArray[5]: 3-minute bars, for the 3m MACD timing
+        // 3m MACD timing: the entry waiting for the 3m signal (waitDir 0 = none).
+        private int waitDir;
+        private MacdArea waitMacd;
+        private string waitType;
+        private DateTime waitUntil;
+        private MACD macd3m;
+        private MacdArea areaMain, areaMid, areaSlow;   // main MACD, 10/72/10 and 20/144/20
+        private bool valid;
+        private Brush upShade, downShade;
+
+        // The trade (reset when the position goes flat).
         private int tradeNumber;
-        private string activeSignal;        // unique entry name per trade, so stops never carry over
-        private string stopName;            // the trade's stop order name ("Stop_<trade number>")
-        private Order stopOrder;            // working stop order, null when none
-        private Order[] partialOrders;      // working limit orders of the two partial sales, null when none
-        private int[] partialQuantity;      // contracts of each partial sale, 0 = none
-        private bool entryPending, exitPending, t1Hit, t2Hit;
-        private bool momentumEnded;         // the trade's momentum has ended (StopType MomentumEnd)
-        private bool momentumExitDue;       // ... and no slower MACD holds the trade: exit
-        private string activeEntry;         // entry type of the trade: Area, Area72, Area144 or Cross
+        private string activeSignal;        // unique entry name per trade
+        private string activeEntry;         // entry type: Area, Area72 or Area144
         private MacdArea activeMacd;        // the MACD of the trade's entry
         private int tradeDir;               // +1 long, -1 short
+        private bool entryPending, exitPending;
+        private Order entryOrder;           // the working entry order (limit order of a pullback entry)
+        private int entryDeadline;          // chart bar at whose close an unfilled pullback entry is cancelled
+        private bool histExitDue;           // the histogram exit is due (done on the next 1m bar)
+        private bool tradeSawSide;          // the trade's MACD histogram has been on the trade's side
+        private bool rocDone;               // the ROC entry of the current main MACD cross is decided
+        private string rocSkip;             // why it was not taken yet ("in trade"), or null
+        // 15m bars in a row the 15m SMA has been below / above the 1h and 4h SMA (SMA duration filter).
+        private int below1h, above1h, below4h, above4h;
+        private double rocBest;             // the largest ROC in the cross's direction in the window
+        private Order[] partialOrders;      // working limit orders of the two partial sales, null when none
+        private Order stopOrder;            // the working stop loss order, null when none
+        private double currentStop = double.NaN;   // its price (StopNATR), NaN when none
+        private int[] partialQuantity;      // contracts of each partial sale, 0 = none
         private DateTime entryTime = DateTime.MinValue;
-        private double entryPrice = double.NaN, bestPrice = double.NaN, currentStop = double.NaN;
-        private Brush upShade, downShade;
+        private double entryPrice = double.NaN, bestPrice = double.NaN;   // bestPrice: best 1m high (long) / low (short) since entry
 
         // Research export (null when off). Path rows are written on each 1m close in a trade.
         private StreamWriter exportPaths, exportTrades;
-        private int exportBars;
+        private string exportRunFolder;     // this run's export folder (for the Python chart)
+        private int exportTradeCount, exportBars;
         private double exportEntryQty, exportEntryValue, exportExitQty, exportExitValue;
         private double exportMfe, exportMae;
-        private double exportEntryAtr = double.NaN;   // chart-bar ATR when the entry filled (for ATR-scaled MAE/MFE)
-        // Market conditions when the entry was decided (known at that moment; exported per trade).
-        private SMA atrAverage;                         // 100-bar average of the chart ATR
-        private Bollinger bollinger;                    // of the chart bars, for the Bollinger width filter
-        private double ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxAtrRatio, ctxSlope, ctxBBWidth, ctxER, ctxF1Points, ctxF1Rel, ctxF1Natr, ctxBBChange;
-        private bool ctxStack;
+        private double exportEntryAtr = double.NaN;
         private DateTime exportExitTime;
         private string exportExitName;
-        private string exportRunFolder;     // this run's export folder (for the Python chart)
+        // Market conditions when the entry was decided (known at that moment; exported per trade).
+        private double ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2;
+        private bool ctxStack;
+        private int ctxAgainst1h = -1, ctxAgainst4h = -1;
+        private int ctx3mRise = -1;                     // 3m histogram: bars in a row rising in the trade's direction
+        private bool ctx3mSide;                         // 3m histogram on the trade's side of zero
         // Written to Parameters.csv so the dashboard shows when trading logic changed between
         // runs. Change it whenever entries, exits or the momentum signal change.
-        private const string CodeVersion = "2026-12-14 long/short switches";
-        private int exportTradeCount;
+        private const string CodeVersion = "2026-12-15 v2 start window";
 
         protected override void OnStateChange()
         {
             if (State == State.SetDefaults)
             {
                 Name = "DornellMomentumStrategy";
-                Description = "Trades momentum from the area between the MACD and its signal line.";
+                Description = "Trades momentum from the area between the MACD and its signal line, in % of ATR.";
                 Calculate = Calculate.OnBarClose;
                 EntriesPerDirection = 1;
                 EntryHandling = EntryHandling.AllEntries;
@@ -187,78 +202,60 @@ namespace NinjaTrader.NinjaScript.Strategies
                 BarsRequiredToTrade = 0;
                 MaximumBarsLookBack = MaximumBarsLookBack.Infinite;
 
-                EnableAreaEntries = true;
-                AreaEntryDelayBars = 0;
-                EnableCrossEntries = false;
-                EnableLongs = EnableShorts = true;
-                EnableMidEntries = EnableSlowEntries = false;
-                MainNeedsMid = MainNeedsSlow = MidNeedsMain = MidNeedsSlow = false;
-                SlowNeedsMain = SlowNeedsMid = CrossNeedsMid = CrossNeedsSlow = false;
-                AreaMidStart = AreaSlowStart = 12;
-                AreaMidHalfLife = AreaSlowHalfLife = 4;
-                AreaSMA1h = AreaSMA4h = CrossSMA1h = CrossSMA4h = false;
-                ATRFilterPeriod = 14;
-                MinATR = 0;
-                MaxATR = 0;
-                ATRFilter2Period = 50;
-                ATRFilter2Windows = 1;
-                ATRFilter2Interval = 1;
-                MinATR2 = 0;
-                MaxATR2 = 0;
-                Contracts = 1;
                 MACDFast = 5; MACDSlow = 36; MACDSmooth = 5;
-                AreaInATR = false;
-                AreaATRPeriod = 460;        // one trading week of 15m bars
-                AreaStart = 12;
-                AreaHalfLife = 4;
+                AreaATRPeriod = 920;        // two trading weeks of 15m bars
+                AreaStart = 30; AreaHalfLife = 4;
+                AreaMidStart = AreaSlowStart = 65;
+                AreaMidHalfLife = AreaSlowHalfLife = 4;
                 AreaDeduct = true;
-                EndStopATR = 1.5;
-                EndStopNATR = 0;
-                EndBelow = 0;
-                EndHist = 0;
-                ATRPeriod = 14;
+                AreaFromTurn = false;
+                AreaStartMaxBars = 0;
+                EndHist = 10;
 
-                ShowShading = true;
-                ShadingOpacity = 15;
-                ShowLabels = true;
-                ShowInfo = true;
-                ShowRejected = true;
+                Contracts = 1;
+                EnableLongs = EnableShorts = true;
+                EnableAreaEntries = true;
+                EnableMidEntries = EnableSlowEntries = false;
+                EnableRocEntry = false;
+                RocBars = 3; RocMinPct = 0.1; RocWindowBars = 3;
+                EntryPullbackATR = 0; EntryPullbackBars = 2;
+
+                ATRFilterPeriod = 10; MinNATR = MaxNATR = 0;
+                ATRFilter2Period = 4; MinNATR2 = MaxNATR2 = 0;
+                ATRFilter2Windows = 1; ATRFilter2Interval = 1;
+                AreaSMA1h = AreaSMA4h = false;
+                SMA1hMaxBars = SMA4hMaxBars = 0;
+                EnableMacd3mTiming = false; Macd3mDipBars = 2; Macd3mValidBars = 2;
+                AreaEntryMinArea = 0; NoEntryFrom = NoEntryTo = 0;
+                TimeExitMinutes = 90;
+                TimeExitMinNATR = 0.1;
+                HistExitPct = 0;
+                Partial1Percent = Partial2Percent = 0;
+                Partial1NATR = 0.17; Partial2NATR = 0.34;
+                StopNATR = 0;
 
                 ShowSMAChart = ShowSMA15m = ShowSMA1h = ShowSMA4h = true;
                 SMAChartPeriod = SMA15mPeriod = SMA1hPeriod = SMA4hPeriod = 20;
+                ShowShading = true;
+                ShadingOpacity = 15;
+                ShowLabels = true;
+                ShowRejected = true;
+                ShowInfo = true;
 
-                EnableStopLoss = true; StopType = DornellStopType.Points; StopPoints = 15; StopATR = 2; StopATRPeriod = 14; StopNATR = 0.2;
-                HoldOnMidArea = HoldOnSlowArea = false;
-                EnableTarget1 = true; Target1Points = 12; Target1StopBelow = 4;
-                EnableTarget2 = true; Target2Points = 24; TrailATR = 16;
-                Partial1Percent = 0; Partial1Points = 12;
-                Partial2Percent = 0; Partial2Points = 24;
-                EnableTimeExit = true; TimeExitMinutes = 60; TimeExitMinPoints = 8;
                 EnableExport = false;
                 ExportFolder = string.Empty;
                 RunPythonChart = true;
+                PythonExe = @"C:\Users\mrwal\AppData\Local\Python\bin\python.exe";
+                PythonScript = @"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\Testscripts\Dornell_Trade_Paths.py";
+                PythonArgs = "--max-minutes 180";
                 SlopeBars = 5;
-                BBPeriod = 20;
-                BBStdDev = 2;
-                BBWidthBars = 5;
-                ERBars = 10;
-                MaxER = 0;
-                ATRFilterUnit = ATRFilter2Unit = DornellATRUnit.Points;
-                RelativeATRPeriod = 920;
+
                 OptTarget = DornellOptimizeTarget.NetProfit;
                 OptMinR2 = 0.8;
                 OptMaxProbability = 5;
                 OptMinTrades = 50;
-                MinBBWidth = MaxBBWidth = 0;
-                ATR1OrBB = false;
-                BBShrinkBars = 5;
-                MaxBBShrinkPct = 0;
-                PythonExe = @"C:\Users\mrwal\AppData\Local\Python\bin\python.exe";
-                PythonScript = @"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\Testscripts\Dornell_Trade_Paths.py";
-                PythonArgs = "--max-minutes 180";
 
-                // Multi-timeframe SMAs; they do not affect the momentum signal (the 15m/1h/4h
-                // values are used by the optional SMA filter of the entries).
+                // Multi-timeframe SMAs; the 15m/1h/4h values are used by the SMA filter.
                 AddPlot(new Stroke(Brushes.DodgerBlue, 1), PlotStyle.Line, "SMA chart");
                 AddPlot(new Stroke(Brushes.Orange, 2), PlotStyle.Line, "SMA 15m");
                 AddPlot(new Stroke(Brushes.DarkViolet, 2), PlotStyle.Line, "SMA 1h");
@@ -269,52 +266,46 @@ namespace NinjaTrader.NinjaScript.Strategies
                 AddDataSeries(BarsPeriodType.Minute, 15);   // BarsArray[1]
                 AddDataSeries(BarsPeriodType.Minute, 60);   // BarsArray[2]
                 AddDataSeries(BarsPeriodType.Minute, 240);  // BarsArray[3]
-                AddDataSeries(BarsPeriodType.Minute, 1);    // BarsArray[4]: orders and exits
+                AddDataSeries(BarsPeriodType.Minute, 1);    // BarsArray[4]: orders and the time exit
+                AddDataSeries(BarsPeriodType.Minute, 3);    // BarsArray[5]: the 3m MACD timing
             }
             else if (State == State.DataLoaded)
             {
                 valid = true;
                 if (MACDFast >= MACDSlow)
                 { Print(Name + ": MACD fast period must be shorter than slow. Strategy inactive."); valid = false; }
-                if (MaxATR > 0 && MaxATR < MinATR)
-                { Print(Name + ": ATR filter 1 maximum must not be lower than its minimum. Strategy inactive."); valid = false; }
-                if (MaxBBWidth > 0 && MaxBBWidth < MinBBWidth)
-                { Print(Name + ": Bollinger width maximum must not be lower than its minimum. Strategy inactive."); valid = false; }
-                if (MaxATR2 > 0 && MaxATR2 < MinATR2)
-                { Print(Name + ": ATR filter 2 maximum must not be lower than its minimum. Strategy inactive."); valid = false; }
+                if (MaxNATR > 0 && MaxNATR < MinNATR)
+                { Print(Name + ": NATR filter 1 maximum must not be lower than its minimum. Strategy inactive."); valid = false; }
+                if (MaxNATR2 > 0 && MaxNATR2 < MinNATR2)
+                { Print(Name + ": NATR filter 2 maximum must not be lower than its minimum. Strategy inactive."); valid = false; }
                 // Indicators keep only their last 256 values.
                 if ((ATRFilter2Windows - 1) * ATRFilter2Interval > 250)
-                { Print(Name + ": ATR filter 2 must not look back more than 250 bars. Strategy inactive."); valid = false; }
-                if (EnableTarget1 && EnableTarget2 && Target2Points <= Target1Points)
-                { Print(Name + ": target 2 must be further than target 1. Strategy inactive."); valid = false; }
+                { Print(Name + ": NATR filter 2 must not look back more than 250 bars. Strategy inactive."); valid = false; }
 
-                atr = ATR(ATRPeriod);
-                atrFilter = ATR(ATRFilterPeriod);
-                atrFilter2 = ATR(ATRFilter2Period);
-                atrLong = ATR(RelativeATRPeriod);
-                atrStop = ATR(StopATRPeriod);
+                areaAtr = ATR(AreaATRPeriod);
+                natr1Atr = ATR(ATRFilterPeriod);
+                natr2Atr = ATR(ATRFilter2Period);
+                atr = ATR(ResearchATRPeriod);
                 atrAverage = SMA(atr, 100);
-                bollinger = Bollinger(BarsArray[0], BBStdDev, BBPeriod);
+                macd3m = MACD(BarsArray[Series3m], MACDFast, MACDSlow, MACDSmooth);
                 tfSma = new SMA[] { SMA(BarsArray[0], SMAChartPeriod), SMA(BarsArray[1], SMA15mPeriod),
                     SMA(BarsArray[2], SMA1hPeriod), SMA(BarsArray[3], SMA4hPeriod) };
-                macd15 = MACD(BarsArray[1], MACDFast, MACDSlow, MACDSmooth);
-                areaAtr = ATR(AreaATRPeriod);
                 areaMain = NewArea("Area", MACDFast, MACDSlow, MACDSmooth, AreaStart, AreaHalfLife);
                 areaMid = NewArea("Area72", 10, 72, 10, AreaMidStart, AreaMidHalfLife);
                 areaSlow = NewArea("Area144", 20, 144, 20, AreaSlowStart, AreaSlowHalfLife);
-                macdHist = double.NaN;
                 tradeNumber = 0;
-                activeSignal = stopName = null;
-                stopOrder = null;
+                below1h = above1h = below4h = above4h = 0;
+                rocDone = false; rocSkip = null;
+                waitDir = 0; waitMacd = null; waitType = null;
+                activeSignal = activeEntry = null;
+                activeMacd = null;
+                tradeDir = 0;
+                entryPending = false;
                 partialOrders = new Order[2];
                 int partial1 = PartialContracts(Partial1Percent);
                 partialQuantity = new[] { partial1, Math.Min(PartialContracts(Partial2Percent), Contracts - partial1) };
                 if ((Partial1Percent > 0 && partialQuantity[0] == 0) || (Partial2Percent > 0 && partialQuantity[1] == 0))
                     Print(Name + ": a partial sale is less than one contract and is skipped. Use more contracts.");
-                entryPending = false;
-                activeEntry = null;
-                activeMacd = null;
-                tradeDir = 0;
                 ResetTrade();
                 upShade = MakeShade(Colors.ForestGreen);
                 downShade = MakeShade(Colors.Firebrick);
@@ -338,35 +329,30 @@ namespace NinjaTrader.NinjaScript.Strategies
         protected override void OnBarUpdate()
         {
             if (!valid) return;
-            // The 15m bar is processed after the chart bar closing at the same time, so the
-            // momentum it sees is already up to date.
-            if (BarsInProgress == 1) { ProcessCrossEntry(); return; }
             if (BarsInProgress == MinuteSeries) { ExportPathRow(); ManagePosition(); return; }
+            if (BarsInProgress == 1) { CountSMASides(); return; }
+            if (BarsInProgress == Series3m) { CheckMacd3mTiming(); return; }
             if (BarsInProgress != 0) return;
             PlotTimeframeSMAs();
             UpdateArea(areaMain);
             UpdateArea(areaMid);
             UpdateArea(areaSlow);
-            if (CurrentBar < ATRPeriod || !(atr[0] > 0) || double.IsInfinity(atr[0])) return;
             UpdateMomentum(areaMain);
             UpdateMomentum(areaMid);
             UpdateMomentum(areaSlow);
-            // The exit itself is done on the 1m bar that closes with this bar (ManagePosition).
-            if (UseMomentumEnd && Position.MarketPosition != MarketPosition.Flat && activeMacd != null)
-            {
-                if (activeMacd.EndedDirection == tradeDir || (activeMacd.CrossAge == 0 && activeMacd.Hist * tradeDir < 0))
-                    momentumEnded = true;
-                else if (activeMacd.State == tradeDir) momentumEnded = false;   // started again while held
-                if (momentumEnded && !HeldBySlowerMacd()) momentumExitDue = true;
-            }
-            ProcessAreaEntry(areaMain, EnableAreaEntries, MainNeedsMid ? areaMid : null, MainNeedsSlow ? areaSlow : null);
-            ProcessAreaEntry(areaMid, EnableMidEntries, MidNeedsMain ? areaMain : null, MidNeedsSlow ? areaSlow : null);
-            ProcessAreaEntry(areaSlow, EnableSlowEntries, SlowNeedsMain ? areaMain : null, SlowNeedsMid ? areaMid : null);
+            CheckHistExit();
+            CheckPullbackEntry();
+            ProcessAreaEntry(areaMain, EnableAreaEntries);
+            ProcessAreaEntry(areaMid, EnableMidEntries);
+            ProcessAreaEntry(areaSlow, EnableSlowEntries);
+            ProcessRocEntry();
 
             if (areaMain.State != 0 && ShowShading && ShadingOpacity > 0)
                 BackBrush = areaMain.State > 0 ? upShade : downShade;
             if (ShowInfo && ChartControl != null && (State == State.Realtime || CurrentBar >= Count - 2)) DrawInfo();
         }
+
+        // ---- Momentum ---------------------------------------------------------------
 
         // One MACD: its area since the histogram last crossed zero, and its momentum.
         private class MacdArea
@@ -375,31 +361,34 @@ namespace NinjaTrader.NinjaScript.Strategies
             public string Name;                 // e.g. "MACD 10/72/10"
             public string Entry;                // its area entry: Area, Area72 or Area144
             public int Warmup;                  // chart bars before the first value
-            public double Start;                // area at which momentum starts, bps of price (or % of ATR)
+            public double Start;                // area at which momentum starts, % of ATR
             public double HalfLife;             // fade, bars (0 = off)
-            public double Area, AreaMax;        // area since the cross, bps of price (or % of ATR); its largest value
+            public double Area;                 // area since the cross, % of ATR
             public double HistMax;              // the largest histogram bar since the cross
-            public double Hist;                  // the last bar's histogram, same unit (signed)
+            public double Hist;                 // the last bar's histogram, % of ATR (signed)
             public int CrossAge;                // chart bars since the cross (0 = the cross bar)
 
             public int State;                   // momentum: +1 up, -1 down, 0 none
-            public int EndedDirection;          // direction of the momentum that ended on this bar, 0 none
             public bool Over;                   // the momentum of the current cross has already ended
             public int Id;                      // number of the momentum
             public int EnteredId = -1;          // one area entry per momentum
             public int Bar = -1;                // chart bar on which the momentum started
-            public double Best, StartAtr, StartPrice;   // best price since the start; ATR and close at the start
+            public TurnSide Up = new TurnSide(1), Down = new TurnSide(-1);   // AreaFromTurn
+            // The stretch since the last zero cross, for the "no entry" label at its end.
+            public int StretchDir;              // +1 above zero, -1 below, 0 none yet
+            public bool StretchDone;            // an entry was taken or labelled as rejected
+            public string StretchSkip;          // why the entry was skipped ("in trade"), or null
+            public double StretchArea;          // the largest area in the stretch's direction
 
-            // Adds a bar's histogram, in the unit of the area, to the area, or subtracts
-            // it when the histogram shrank. The area is in the direction of the cross:
-            // positive after both up and down crosses.
+            // Adds a bar's histogram to the area, or subtracts it when the histogram shrank
+            // (deduct). The area is in the direction of the cross: positive after both up and
+            // down crosses.
             public void Update(double hist, bool deduct)
             {
                 double size = Math.Abs(hist);
-                bool crossed = !(Hist * hist > 0);
-                if (crossed)   // starts again
+                if (!(Hist * hist > 0))     // crossed: starts again
                 {
-                    Area = AreaMax = HistMax = size;
+                    Area = HistMax = size;
                     CrossAge = 0;
                     Over = false;
                 }
@@ -409,10 +398,51 @@ namespace NinjaTrader.NinjaScript.Strategies
                     if (HalfLife > 0) size *= Math.Pow(0.5, CrossAge / HalfLife);
                     bool shrank = Math.Abs(hist) < Math.Abs(Hist);
                     Area += deduct && shrank ? -size : size;
-                    AreaMax = Math.Max(AreaMax, Area);
                     HistMax = Math.Max(HistMax, Math.Abs(hist));
                 }
                 Hist = hist;
+            }
+        }
+
+        // Area measured from the last low (up side) or high (down side) instead of zero (AreaFromTurn).
+        // Up side: the line is the lowest histogram bar of the latest stretch below zero; down side: the
+        // highest bar of the latest stretch above zero. A new stretch, or a new low/high, moves the line
+        // and resets the area to 0; the zero cross itself does not. Each bar adds its height above the
+        // line, with fade and deduct as in the normal area.
+        private class TurnSide
+        {
+            public readonly int Dir;            // +1 up, -1 down
+            public bool HasLine;                // the histogram has been on the far side of zero at least once
+            public double Line;                 // the line, in the side's direction (0 or below)
+            public double Area, AreaMax;        // area above the line since it was set; its largest value
+            public double Prev;                 // the last bar's height above the line
+            public int Age = -1;                // bars since the line was set (-1 = the bar it was set on)
+            public bool Over;                   // this side's momentum has ended until the line resets
+            public bool JustReset, NewStretch;  // on this bar: the line was reset; because of a zero cross
+
+            public TurnSide(int dir) { Dir = dir; }
+
+            public void Update(double hist, double prevHist, double halfLife, bool deduct)
+            {
+                double h = Dir * hist, p = Dir * prevHist;
+                NewStretch = h < 0 && !(p < 0);
+                JustReset = h < 0 && (NewStretch || !HasLine || h < Line);
+                if (JustReset)
+                {
+                    Line = h;
+                    HasLine = true;
+                    Area = AreaMax = Prev = 0;
+                    Age = -1;
+                    Over = false;
+                    return;
+                }
+                if (!HasLine) return;
+                double height = h - Line;
+                Age++;
+                double size = height * (halfLife > 0 ? Math.Pow(0.5, Age / halfLife) : 1);
+                Area += deduct && height < Prev ? -size : size;
+                AreaMax = Math.Max(AreaMax, Area);
+                    Prev = height;
             }
         }
 
@@ -422,69 +452,90 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Start = start, HalfLife = halfLife, Name = string.Format("MACD {0}/{1}/{2}", fast, slow, smooth) };
         }
 
-        private string AreaUnit { get { return AreaInATR ? "% of ATR" : "bps"; } }
-
         private void UpdateArea(MacdArea m)
         {
-            double unit = AreaInATR ? areaAtr[0] / 100 : Close[0] / 10000;     // 1 % of ATR or 1 bps of price, in points
-            if (CurrentBar >= m.Warmup && unit > 0)
-                m.Update(m.Macd.Diff[0] / unit, AreaDeduct);
+            double unit = areaAtr[0] / 100;     // 1 % of ATR, in points
+            if (CurrentBar < m.Warmup || !(unit > 0) || double.IsInfinity(unit)) return;
+            double hist = m.Macd.Diff[0] / unit, prev = m.Hist;
+            m.Update(hist, AreaDeduct);
+            if (AreaFromTurn)
+            {
+                m.Up.Update(hist, prev, m.HalfLife, AreaDeduct);
+                m.Down.Update(hist, prev, m.HalfLife, AreaDeduct);
+            }
+            if (m.CrossAge == 0)    // a new stretch starts: label the one that just ended
+            {
+                if (m.StretchDir != 0) LabelStretch(m);
+                m.StretchDir = hist > 0 ? 1 : -1;
+                m.StretchDone = false;
+                m.StretchSkip = null;
+                m.StretchArea = 0;
+            }
+            // Only the area reached within the start window counts for the "no entry" label.
+            TurnSide own = m.StretchDir > 0 ? m.Up : m.Down;
+            if (InStartWindow(AreaFromTurn ? own.Age + 2 : m.CrossAge + 1))
+                m.StretchArea = Math.Max(m.StretchArea, AreaFromTurn ? own.Area : m.Area);
         }
 
-        private bool UseMomentumEnd { get { return EnableStopLoss && StopType == DornellStopType.MomentumEnd; } }
+        // Start window: bar number counted from the cross (1 = the cross bar; with AreaFromTurn from
+        // the low/high) within AreaStartMaxBars, or always when that is 0.
+        private bool InStartWindow(int barNumber) { return AreaStartMaxBars <= 0 || barNumber <= AreaStartMaxBars; }
 
-        // After the trade's momentum has ended: whether a MACD slower than the trade's own still
-        // has momentum in the trade's direction, which keeps the trade open.
-        private bool HeldBySlowerMacd()
+        // At the end of a stretch without an entry or a rejection label: why there was no entry.
+        private void LabelStretch(MacdArea m)
         {
-            if (HoldOnMidArea && activeMacd == areaMain && areaMid.State == tradeDir) return true;
-            return HoldOnSlowArea && activeMacd != areaSlow && areaSlow.State == tradeDir;
+            bool enabled = m == areaMain ? EnableAreaEntries : m == areaMid ? EnableMidEntries : EnableSlowEntries;
+            if (m.StretchDone || !enabled || !DirectionOn(m.StretchDir)) return;
+            DrawRejected(m.Entry, m.StretchDir, m.StretchSkip ?? string.Format("area {0:0}/{1:0}", m.StretchArea, m.Start)
+                + (m.StretchSkip == null && AreaStartMaxBars > 0 ? " in " + AreaStartMaxBars + " bars" : ""), 1);
         }
 
-        // A close beyond this price ends the momentum.
-        private double MomentumStop(MacdArea m)
-        {
-            return m.Best - m.State * (EndStopNATR > 0 ? m.StartPrice * EndStopNATR / 100 : EndStopATR * m.StartAtr);
-        }
-
-        private bool EndStopOn { get { return EndStopATR > 0 || EndStopNATR > 0; } }
-
-        // Momentum starts once the area since the cross reaches the MACD's start area. It ends
-        // when a bar closes beyond the ATR stop, the area shrinks below EndBelow or the histogram
-        // shrinks enough (then not again until the next cross), and always at a cross to the
-        // other side.
+        // Momentum ends on the cross to the other side, or when the histogram shrinks to EndHist %
+        // of its largest bar since the cross (then not again until the next cross). It starts
+        // once the area since the cross reaches the MACD's start area.
         private void UpdateMomentum(MacdArea m)
         {
-            m.EndedDirection = 0;
+            if (AreaFromTurn) { UpdateTurnMomentum(m); return; }
             if (m.State != 0 && m.State * m.Hist < 0) EndMomentum(m, "MACD cross");
-            if (m.State != 0)
-            {
-                m.Best = m.State > 0 ? Math.Max(m.Best, High[0]) : Math.Min(m.Best, Low[0]);
-                if (EndStopOn && m.State * (Close[0] - MomentumStop(m)) < 0)
-                {
-                    EndMomentum(m, EndStopNATR > 0 ? "NATR stop" : "ATR stop");
-                    m.Over = true;
-                }
-            }
-            if (m.State != 0 && EndBelow > 0 && m.AreaMax >= EndBelow && m.Area < EndBelow)
-            {
-                EndMomentum(m, "smaller area");
-                m.Over = true;
-            }
             if (m.State != 0 && Math.Abs(m.Hist) <= m.HistMax * EndHist / 100)
             {
                 EndMomentum(m, "smaller histogram");
                 m.Over = true;
             }
-            if (m.State == 0 && !m.Over && m.Area >= m.Start)
+            if (m.State == 0 && !m.Over && m.Area >= m.Start && InStartWindow(m.CrossAge + 1))
             {
                 m.State = m.Hist > 0 ? 1 : -1;
                 m.Id++;
                 m.Bar = CurrentBar;
-                m.Best = m.State > 0 ? High[0] : Low[0];
-                m.StartAtr = atr[0];
-                m.StartPrice = Close[0];
             }
+        }
+
+        // AreaFromTurn: momentum of a side ends when its line resets (a zero cross against it, or a
+        // new low/high), or by EndHist on the real histogram: once it is on the momentum's side of
+        // zero, when it shrinks to EndHist % of its largest bar since the real zero cross (then
+        // not again until the line resets). A side starts when its area reaches the start
+        // area; that ends the other side's momentum (which then does not restart until its line
+        // resets). If both sides could start, the larger area wins.
+        private void UpdateTurnMomentum(MacdArea m)
+        {
+            if (m.State != 0)
+            {
+                TurnSide s = m.State > 0 ? m.Up : m.Down;
+                if (s.JustReset) EndMomentum(m, s.NewStretch ? "MACD cross" : m.State > 0 ? "new low" : "new high");
+                else if (m.State * m.Hist > 0 && Math.Abs(m.Hist) <= m.HistMax * EndHist / 100) { EndMomentum(m, "smaller histogram"); s.Over = true; }
+            }
+            TurnSide next = null;
+            foreach (TurnSide s in new[] { m.Up, m.Down })
+                if (s.Dir != m.State && !s.Over && s.HasLine && s.Area >= m.Start && InStartWindow(s.Age + 2) && (next == null || s.Area > next.Area)) next = s;
+            if (next == null) return;
+            if (m.State != 0)
+            {
+                (m.State > 0 ? m.Up : m.Down).Over = true;
+                EndMomentum(m, "opposite momentum");
+            }
+            m.State = next.Dir;
+            m.Id++;
+            m.Bar = CurrentBar;
         }
 
         // The chart labels (like the shading) are for the main MACD only.
@@ -499,7 +550,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                     m.State > 0 ? Brushes.ForestGreen : Brushes.Firebrick, new SimpleFont("Arial", 9),
                     System.Windows.TextAlignment.Center, Brushes.Transparent, Brushes.White, 75);
             }
-            m.EndedDirection = m.State;
             m.State = 0;
         }
 
@@ -515,220 +565,86 @@ namespace NinjaTrader.NinjaScript.Strategies
                     Values[i][0] = tfSma[i][0];
         }
 
-        // 15m MACD histogram zero cross, evaluated when the 15m bar closes. The order is
-        // submitted to the 1m series and fills at the next 1m bar open, so
-        // exits are managed from the first minute.
-        private void ProcessCrossEntry()
-        {
-            if (CurrentBars[0] < 0 || CurrentBars[1] < MACDSlow + MACDSmooth) return;
-            double prev = macd15.Diff[1], cur = macd15.Diff[0];
-            macdHist = cur;
-            if (!EnableCrossEntries) return;
-            int direction = prev <= 0 && cur > 0 ? 1 : prev >= 0 && cur < 0 ? -1 : 0;
-            if (direction == 0 || !DirectionOn(direction)) return;
+        // ---- Entries ----------------------------------------------------------------
 
-            string reason = null;
-            if (Position.MarketPosition != MarketPosition.Flat || entryPending) reason = "in position";
-            else reason = SMARejection(direction, CrossSMA1h, CrossSMA4h)
-                ?? AreaRejection(direction, CrossNeedsMid ? areaMid : null, CrossNeedsSlow ? areaSlow : null) ?? ATRRejection() ?? BBShrinkRejection() ?? ERRejection();
-            if (reason != null)
+        // Area entry of one MACD: once per momentum, on the first chart-bar close from its start
+        // on which the strategy is flat.
+        private void ProcessAreaEntry(MacdArea m, bool enabled)
+        {
+            if (!enabled || m.State == 0) return;
+            bool ownStretch = m.State == m.StretchDir;
+            if (m.Id == m.EnteredId) { if (ownStretch) m.StretchDone = true; return; }
+            if (!DirectionOn(m.State)) return;
+            if (Busy)
             {
-                DrawRejected("Cross", direction, reason);
+                if (ownStretch) m.StretchSkip = "in trade";
                 return;
             }
-
-            SubmitEntry(direction, "Cross", areaMain);
+            m.EnteredId = m.Id;
+            if (ownStretch) m.StretchDone = true;
+            double area = AreaFromTurn ? (m.State > 0 ? m.Up : m.Down).Area : m.Area;
+            string reason = TimeRejection()
+                ?? (AreaEntryMinArea > 0 && area < AreaEntryMinArea ? string.Format("area {0:0}<{1:0}", area, AreaEntryMinArea) : null)
+                ?? SMARejection(m.State) ?? NATRRejection();
+            if (reason != null) { DrawRejected(m.Entry, m.State, reason, 0); return; }
+            StartEntry(m.State, m, m.Entry);
         }
 
-        // Area entry of one MACD: once per momentum start, on the first chart-bar close at least
-        // AreaEntryDelayBars bars after it (0 = the bar on which it starts), when flat.
-        // needed1 and needed2: the other MACDs whose area is required too (null = not required).
-        private void ProcessAreaEntry(MacdArea m, bool enabled, MacdArea needed1, MacdArea needed2)
+        // Entry time block: the chart bar's close time (chart time zone) in [NoEntryFrom, NoEntryTo),
+        // which may span midnight. Returns why an entry is rejected, or null.
+        private string TimeRejection()
         {
-            if (!enabled || m.State == 0 || m.Id == m.EnteredId || !DirectionOn(m.State)) return;
-            if (CurrentBar - m.Bar < AreaEntryDelayBars) return;
-            if (Position.MarketPosition != MarketPosition.Flat || entryPending || exitPending) return;
-            m.EnteredId = m.Id;
-            string reason = SMARejection(m.State, AreaSMA1h, AreaSMA4h) ?? AreaRejection(m.State, needed1, needed2) ?? ATRRejection() ?? BBShrinkRejection() ?? ERRejection();
-            if (reason != null) { DrawRejected(m.Entry, m.State, reason); return; }
-            SubmitEntry(m.State, m.Entry, m);
+            if (NoEntryFrom == NoEntryTo) return null;
+            int t = Times[0][0].Hour * 100 + Times[0][0].Minute;
+            bool blocked = NoEntryFrom < NoEntryTo ? t >= NoEntryFrom && t < NoEntryTo : t >= NoEntryFrom || t < NoEntryTo;
+            return blocked ? "time" : null;
         }
 
         // Longs and shorts can each be switched off; those entries are skipped without a label.
         private bool DirectionOn(int direction) { return direction > 0 ? EnableLongs : EnableShorts; }
 
-        // MACD area filter: each MACD given must have at least its start area in the entry's
-        // direction. Returns why an entry is rejected, or null when it passes.
-        private string AreaRejection(int direction, MacdArea needed1, MacdArea needed2)
-        {
-            return AreaCheck(needed1, direction) ?? AreaCheck(needed2, direction);
-        }
-
-        private string AreaCheck(MacdArea m, int direction)
-        {
-            if (m == null || (direction * m.Hist > 0 && m.Area >= m.Start)) return null;
-            if (CurrentBars[0] < m.Warmup) return m.Name + " needs more bars";
-            return string.Format("{0} {1} {2:0.0}", m.Name, m.Hist < 0 ? "down" : "up", m.Area);
-        }
-
-        // Volatility filters: ATR filter 1 and the Bollinger width filter (both must pass, or with
-        // ATR1OrBB one of them when both are on), then ATR filter 2. Returns why an entry is
-        // rejected, or null when it passes.
-        private string ATRRejection()
-        {
-            string atr1 = ATRCheck(atrFilter, ATRFilterPeriod, MinATR, MaxATR, 1, 1, ATRFilterUnit);
-            string bb = BBRejection();
-            bool bothOn = (MinATR > 0 || MaxATR > 0) && (MinBBWidth > 0 || MaxBBWidth > 0);
-            string first = ATR1OrBB && bothOn ? (atr1 != null && bb != null ? atr1 + " and " + bb : null) : atr1 ?? bb;
-            return first ?? ATRCheck(atrFilter2, ATRFilter2Period, MinATR2, MaxATR2, ATRFilter2Windows, ATRFilter2Interval, ATRFilter2Unit);
-        }
-
-        // Efficiency ratio of the chart bars over ERBars bars, signed: (close now - close ERBars
-        // bars ago) / sum of |close-to-close moves|. NaN until there are enough bars.
-        private double EfficiencyRatio()
-        {
-            if (CurrentBars[0] < ERBars) return double.NaN;
-            double path = 0;
-            for (int i = 0; i < ERBars; i++) path += Math.Abs(Closes[0][i] - Closes[0][i + 1]);
-            return path > 0 ? (Closes[0][0] - Closes[0][ERBars]) / path : 0;
-        }
-
-        // Efficiency ratio filter: at most MaxER in either direction (0 = off). Returns why an
-        // entry is rejected, or null when it passes.
-        private string ERRejection()
-        {
-            if (MaxER <= 0) return null;
-            double er = EfficiencyRatio();
-            if (double.IsNaN(er)) return "ER needs more bars";
-            return Math.Abs(er) > MaxER ? string.Format("ER {0:0.00}", er) : null;
-        }
-
-        // Bollinger upper minus lower band of the chart bars, averaged over the last
-        // BBWidthBars bars, in points (NaN until there are enough bars).
-        private double BBWidth()
-        {
-            if (CurrentBars[0] < BBPeriod + BBWidthBars - 2) return double.NaN;
-            double sum = 0;
-            for (int i = 0; i < BBWidthBars; i++) sum += bollinger.Upper[i] - bollinger.Lower[i];
-            return sum / BBWidthBars;
-        }
-
-        // Bollinger width (upper minus lower band) now compared with BBShrinkBars bars ago, in %
-        // (negative = the bands narrowed). NaN until there are enough bars.
-        private double BBWidthChangePct()
-        {
-            if (CurrentBars[0] < BBPeriod - 1 + BBShrinkBars) return double.NaN;
-            double now = bollinger.Upper[0] - bollinger.Lower[0];
-            double then = bollinger.Upper[BBShrinkBars] - bollinger.Lower[BBShrinkBars];
-            return then > 0 ? (now - then) / then * 100 : double.NaN;
-        }
-
-        // Bollinger shrink filter: the width must not have shrunk by more than MaxBBShrinkPct %
-        // over the last BBShrinkBars bars (0 = off). Returns why an entry is rejected, or null.
-        private string BBShrinkRejection()
-        {
-            if (MaxBBShrinkPct <= 0) return null;
-            double change = BBWidthChangePct();
-            if (double.IsNaN(change)) return "BB change needs more bars";
-            return change < -MaxBBShrinkPct ? string.Format("BB width {0:+0;-0}% in {1} bars", change, BBShrinkBars) : null;
-        }
-
-        // Bollinger width filter: within MinBBWidth and MaxBBWidth (0 = off). Returns why an
-        // entry is rejected, or null when it passes.
-        private string BBRejection()
-        {
-            if (MinBBWidth <= 0 && MaxBBWidth <= 0) return null;
-            double w = BBWidth();
-            if (double.IsNaN(w)) return "BB width needs more bars";
-            if (w < MinBBWidth || (MaxBBWidth > 0 && w > MaxBBWidth)) return string.Format("BB width {0:0.00}", w);
-            return null;
-        }
-
-        // An ATR value barsAgo chart bars back, in the given unit (NaN when it cannot be computed).
-        private double ATRInUnit(ATR indicator, int barsAgo, DornellATRUnit unit)
-        {
-            double v = indicator[barsAgo];
-            if (unit == DornellATRUnit.Relative) { double l = atrLong[barsAgo]; return l > 0 ? v / l : double.NaN; }
-            if (unit == DornellATRUnit.NATR) { double c = Closes[0][barsAgo]; return c > 0 ? v / c * 100 : double.NaN; }
-            return v;
-        }
-
-        private static string ATRText(double v, DornellATRUnit unit)
-        {
-            return unit == DornellATRUnit.Relative ? v.ToString("0.00") + "x" : unit == DornellATRUnit.NATR ? v.ToString("0.000") + "%" : v.ToString("0.00");
-        }
-
-        // Checks the ATR at the last closed chart bar and then every "interval" bars further
-        // back, "windows" times in all; every value must be within the limits. A limit of 0 is
-        // off. With a limit set, there is no entry until there are enough bars.
-        private string ATRCheck(ATR indicator, int period, double min, double max, int windows, int interval, DornellATRUnit unit)
-        {
-            if (min <= 0 && max <= 0) return null;
-            if (CurrentBars[0] < period + (windows - 1) * interval) return string.Format("ATR({0}) needs more bars", period);
-            for (int i = 0; i < windows; i++)
-            {
-                double value = ATRInUnit(indicator, i * interval, unit);
-                if (double.IsNaN(value) || value < min || (max > 0 && value > max))
-                    return string.Format("ATR({0}) {1}", period, ATRText(value, unit))
-                        + (i > 0 ? string.Format(", {0} bars back", i * interval) : "");
-            }
-            return null;
-        }
-
-        private void DrawRejected(string entry, int direction, string reason)
-        {
-            if (!ShowRejected || ChartControl == null) return;
-            int b = BarsInProgress;
-            Draw.Text(this, "DM_Rejected_" + entry + "_" + CurrentBars[b], false,
-                entry + (direction > 0 ? " long x " : " short x ") + reason, Times[b][0],
-                direction > 0 ? Lows[b][0] : Highs[b][0], direction > 0 ? -15 : 15, Brushes.Gray,
-                new SimpleFont("Arial", 9), System.Windows.TextAlignment.Center,
-                Brushes.Transparent, Brushes.Transparent, 0);
-        }
-
-        // Shared by all entries. Orders go to the 1m series and fill at the next 1m bar
-        // open. Each trade gets a unique name, so its stop never carries over.
-        private void SubmitEntry(int direction, string entryType, MacdArea m)
-        {
-            if (CurrentBars[MinuteSeries] < 0) return;
-            ResetTrade();
-            tradeNumber++;
-            activeEntry = entryType;
-            activeMacd = m;
-            tradeDir = direction;
-            activeSignal = entryType + (direction > 0 ? "Long_" : "Short_") + tradeNumber;
-            stopName = "Stop_" + tradeNumber;
-            RecordEntryContext(direction);
-            // The initial stop is placed when the entry fills (OnExecutionUpdate).
-            Order entry = direction > 0 ? EnterLong(MinuteSeries, Contracts, activeSignal)
-                                        : EnterShort(MinuteSeries, Contracts, activeSignal);
-            entryPending = entry != null;
-        }
-
-        // Research: conditions at the entry decision, from completed chart bars only.
-        private void RecordEntryContext(int direction)
-        {
-            ctxArea = activeMacd.Area;
-            ctxCrossAge = activeMacd.CrossAge;
-            double a = CurrentBars[0] >= ATRPeriod ? atr[0] : double.NaN;
-            ctxSmaDistAtr = a > 0 && CurrentBars[0] >= SMAChartPeriod - 1 ? (Closes[0][0] - tfSma[0][0]) / a : double.NaN;
-            ctxAtrRatio = a > 0 && CurrentBars[0] >= ATRPeriod + 100 && atrAverage[0] > 0 ? a / atrAverage[0] : double.NaN;
-            ctxStack = SMARejection(direction, true, true) == null;
-            ctxSlope = CurrentBars[0] >= SMAChartPeriod - 1 + SlopeBars
-                ? (tfSma[0][0] - tfSma[0][SlopeBars]) / SlopeBars : double.NaN;
-            ctxBBWidth = BBWidth();
-            ctxER = EfficiencyRatio();
-            ctxBBChange = BBWidthChangePct();
-            ctxF1Points = CurrentBars[0] >= ATRFilterPeriod ? atrFilter[0] : double.NaN;
-            ctxF1Rel = CurrentBars[0] >= ATRFilterPeriod ? ATRInUnit(atrFilter, 0, DornellATRUnit.Relative) : double.NaN;
-            ctxF1Natr = CurrentBars[0] >= ATRFilterPeriod ? ATRInUnit(atrFilter, 0, DornellATRUnit.NATR) : double.NaN;
-        }
-
         // SMA filter: the 15m SMA must be above (long) / below (short) the 1h and/or 4h SMA.
         // Returns why an entry is rejected, or null when it passes. Values are from completed
         // bars already processed: a higher-timeframe bar closing at the same time as the bar
         // of the entry decision comes after it, so there the previous bar's value is used.
-        private string SMARejection(int direction, bool use1h, bool use4h)
+        private string SMARejection(int direction)
+        {
+            return SMACheck(direction, AreaSMA1h, AreaSMA4h) ?? SMADurationCheck(direction);
+        }
+
+        // At each 15m bar close: how many 15m bars in a row the 15m SMA has been below / above the
+        // 1h and 4h SMA. A higher-timeframe bar closing at the same time is processed after this,
+        // so its previous value is used (as in the SMA filter).
+        private void CountSMASides()
+        {
+            if (CurrentBars[1] < SMA15mPeriod - 1) return;
+            double s15 = tfSma[1][0];
+            if (CurrentBars[2] >= SMA1hPeriod - 1)
+            {
+                double s = tfSma[2][0];
+                below1h = s15 < s ? below1h + 1 : 0;
+                above1h = s15 > s ? above1h + 1 : 0;
+            }
+            if (CurrentBars[3] >= SMA4hPeriod - 1)
+            {
+                double s = tfSma[3][0];
+                below4h = s15 < s ? below4h + 1 : 0;
+                above4h = s15 > s ? above4h + 1 : 0;
+            }
+        }
+
+        // SMA duration filter: the 15m SMA must not have been on the wrong side of the 1h / 4h SMA
+        // for more than SMA1hMaxBars / SMA4hMaxBars 15m bars in a row (0 = off).
+        private string SMADurationCheck(int direction)
+        {
+            int against1h = direction > 0 ? below1h : above1h, against4h = direction > 0 ? below4h : above4h;
+            string side = direction > 0 ? "<" : ">";
+            if (SMA1hMaxBars > 0 && against1h > SMA1hMaxBars) return string.Format("15m{0}1h SMA {1} bars", side, against1h);
+            if (SMA4hMaxBars > 0 && against4h > SMA4hMaxBars) return string.Format("15m{0}4h SMA {1} bars", side, against4h);
+            return null;
+        }
+
+        private string SMACheck(int direction, bool use1h, bool use4h)
         {
             if (!use1h && !use4h) return null;
             if (CurrentBars[1] < SMA15mPeriod - 1 || (use1h && CurrentBars[2] < SMA1hPeriod - 1)
@@ -739,78 +655,219 @@ namespace NinjaTrader.NinjaScript.Strategies
             return null;
         }
 
-        // All exits, evaluated on each 1m bar close; market exits fill at the next 1m open.
+        // Bars in a row the 3m MACD histogram has risen (long) / fallen (short), up to 100; -1 when
+        // there are not enough 3m bars.
+        private int Macd3mRise(int direction)
+        {
+            int b = CurrentBars[Series3m], warmup = MACDSlow + MACDSmooth;
+            if (b < warmup + 1) return -1;
+            int n = 0;
+            while (n < 100 && b - n - 1 >= warmup && direction * (macd3m.Diff[n] - macd3m.Diff[n + 1]) > 0) n++;
+            return n;
+        }
+
+        // 3m MACD turn at the last closed 3m bar. Long: the histogram crosses above 0, or it stays
+        // above 0, fell for at least Macd3mDipBars bars in a row and now rises. Short the mirror.
+        private bool Macd3mTurn(int d)
+        {
+            int b = CurrentBars[Series3m], warmup = MACDSlow + MACDSmooth;
+            if (b < warmup + 1) return false;
+            double h0 = d * macd3m.Diff[0], h1 = d * macd3m.Diff[1];
+            if (h0 <= h1 || h0 <= 0) return false;      // must rise, and end above 0
+            if (h1 <= 0) return true;                   // the cross
+            int dip = 0;                                // falls in a row above 0 before this bar
+            while (dip < Macd3mDipBars && b - dip - 2 >= warmup
+                   && d * macd3m.Diff[dip + 1] > 0 && d * macd3m.Diff[dip + 1] < d * macd3m.Diff[dip + 2]) dip++;
+            return dip >= Macd3mDipBars;
+        }
+
+        // In a trade, an entry order working, or an entry waiting for the 3m signal.
+        private bool Busy
+        {
+            get { return Position.MarketPosition != MarketPosition.Flat || entryPending || exitPending || waitDir != 0; }
+        }
+
+        // An entry that passed its filters: sent now, or with 3m MACD timing on, kept waiting for
+        // the 3m signal for at most Macd3mValidBars chart bars.
+        private void StartEntry(int direction, MacdArea m, string entryType)
+        {
+            if (!EnableMacd3mTiming) { SubmitEntry(direction, m, entryType); return; }
+            waitDir = direction;
+            waitMacd = m;
+            waitType = entryType;
+            int minutes = BarsPeriod.BarsPeriodType == BarsPeriodType.Minute ? BarsPeriod.Value : 15;
+            waitUntil = Time[0].AddMinutes(Macd3mValidBars * minutes);
+        }
+
+        // At each 3m bar close: enter once the 3m histogram is on the entry's side of zero and has
+        // turned (Macd3mTurn); give up after waitUntil.
+        private void CheckMacd3mTiming()
+        {
+            if (waitDir == 0) return;
+            if (Position.MarketPosition != MarketPosition.Flat || entryPending || exitPending) { waitDir = 0; return; }
+            int d = waitDir;
+            // A 3m bar after waitUntil (e.g. the next session) never enters.
+            if (Time[0] <= waitUntil && Macd3mTurn(d))
+            {
+                waitDir = 0;
+                SubmitEntry(d, waitMacd, waitType);
+                return;
+            }
+            if (Time[0] >= waitUntil)
+            {
+                waitDir = 0;
+                if (ShowRejected && ChartControl != null)
+                    Draw.Text(this, "DM_No3m_" + waitType + d + "_" + CurrentBars[0], false, waitType + (d > 0 ? " long x no 3m" : " short x no 3m"),
+                        Times[0][0], d > 0 ? Lows[0][0] : Highs[0][0], d > 0 ? -15 : 15, Brushes.Gray,
+                        new SimpleFont("Arial", 9), System.Windows.TextAlignment.Center, Brushes.Transparent, Brushes.Transparent, 0);
+            }
+        }
+
+        // NATR filters 1 and 2; both must pass. Returns why an entry is rejected, or null.
+        private string NATRRejection()
+        {
+            return NATRCheck(natr1Atr, ATRFilterPeriod, MinNATR, MaxNATR, 1, 1)
+                ?? NATRCheck(natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval);
+        }
+
+        // NATR = ATR / close x 100 (% of price), barsAgo chart bars back; NaN when not computable.
+        private double NATR(ATR indicator, int barsAgo)
+        {
+            double c = Closes[0][barsAgo];
+            return c > 0 ? indicator[barsAgo] / c * 100 : double.NaN;
+        }
+
+        // Checks the NATR at the last closed chart bar and then every "interval" bars further
+        // back, "windows" times in all; every value must be within the limits. A limit of 0 is
+        // off. With a limit set, there is no entry until there are enough bars.
+        private string NATRCheck(ATR indicator, int period, double min, double max, int windows, int interval)
+        {
+            if (min <= 0 && max <= 0) return null;
+            if (CurrentBars[0] < period + (windows - 1) * interval) return string.Format("NATR({0}) needs more bars", period);
+            for (int i = 0; i < windows; i++)
+            {
+                double value = NATR(indicator, i * interval);
+                if (double.IsNaN(value) || value < min || (max > 0 && value > max))
+                    return string.Format("NATR({0}) {1:0.000}%", period, value)
+                        + (i > 0 ? string.Format(", {0} bars back", i * interval) : "");
+            }
+            return null;
+        }
+
+        private void DrawRejected(string entry, int direction, string reason, int barsAgo)
+        {
+            if (!ShowRejected || ChartControl == null) return;
+            Draw.Text(this, "DM_Rejected_" + entry + direction + "_" + (CurrentBar - barsAgo), false,
+                entry + (direction > 0 ? " long x " : " short x ") + reason, barsAgo,
+                direction > 0 ? Low[barsAgo] : High[barsAgo], direction > 0 ? -15 : 15, Brushes.Gray,
+                new SimpleFont("Arial", 9), System.Windows.TextAlignment.Center,
+                Brushes.Transparent, Brushes.Transparent, 0);
+        }
+
+        // The order goes to the 1m series and fills at the next 1m bar open. Each trade gets a
+        // unique name.
+        // ROC entry on the main MACD: from the bar after a zero cross up to RocWindowBars bars after
+        // it, enter in the cross's direction once price moved at least RocMinPct % over the last
+        // RocBars bars. Once per cross. A label tells why there was no entry.
+        private void ProcessRocEntry()
+        {
+            MacdArea m = areaMain;
+            if (m.CrossAge == 0) { rocDone = false; rocSkip = null; rocBest = double.NegativeInfinity; }
+            if (!EnableRocEntry || rocDone || m.CrossAge < 1 || m.CrossAge > RocWindowBars || CurrentBar < RocBars) return;
+            int d = m.Hist > 0 ? 1 : -1;
+            if (!DirectionOn(d)) { rocDone = true; return; }
+            double then = Close[RocBars];
+            double roc = then > 0 ? d * (Close[0] - then) / then * 100 : double.NaN;
+            if (!double.IsNaN(roc)) rocBest = Math.Max(rocBest, roc);
+            if (roc >= RocMinPct)
+            {
+                if (!Busy)
+                {
+                    rocDone = true;
+                    string reason = TimeRejection() ?? SMARejection(d) ?? NATRRejection();
+                    if (reason != null) DrawRejected("Roc", d, reason, 0);
+                    else StartEntry(d, m, "Roc");
+                    return;
+                }
+                rocSkip = "in trade";
+            }
+            if (m.CrossAge == RocWindowBars)
+            {
+                rocDone = true;
+                DrawRejected("Roc", d, rocSkip ?? string.Format("ROC {0:0.00}/{1:0.00}%", rocBest, RocMinPct), 0);
+            }
+        }
+
+        private void SubmitEntry(int direction, MacdArea m, string entryType)
+        {
+            if (CurrentBars[MinuteSeries] < 0) return;
+            ResetTrade();
+            tradeNumber++;
+            activeEntry = entryType;
+            activeMacd = m;
+            tradeDir = direction;
+            activeSignal = entryType + (direction > 0 ? "Long_" : "Short_") + tradeNumber;
+            RecordEntryContext(direction);
+            Order entry;
+            // Close[0]: the chart close, or with 3m MACD timing the 3m close of the signal.
+            if (EntryPullbackATR > 0 && CurrentBars[0] >= ResearchATRPeriod && atr[0] > 0)
+            {
+                double price = Instrument.MasterInstrument.RoundToTickSize(Close[0] - direction * EntryPullbackATR * atr[0]);
+                entry = direction > 0 ? EnterLongLimit(MinuteSeries, true, Contracts, price, activeSignal)
+                                      : EnterShortLimit(MinuteSeries, true, Contracts, price, activeSignal);
+                entryDeadline = CurrentBars[0] + EntryPullbackBars;
+            }
+            else
+                entry = direction > 0 ? EnterLong(MinuteSeries, Contracts, activeSignal)
+                                      : EnterShort(MinuteSeries, Contracts, activeSignal);
+            entryOrder = entry;
+            entryPending = entry != null;
+        }
+
+        // Pullback entry: an entry limit order not filled within EntryPullbackBars chart bars is
+        // cancelled (at that bar's close), and the trade is skipped.
+        private void CheckPullbackEntry()
+        {
+            if (!entryPending || entryOrder == null || entryOrder.OrderType != OrderType.Limit
+                || Order.IsTerminalState(entryOrder.OrderState) || entryOrder.Filled > 0 || CurrentBar < entryDeadline) return;
+            CancelOrder(entryOrder);
+            DrawRejected(activeEntry, tradeDir, "no pullback", 0);
+        }
+
+        // ---- Exits ------------------------------------------------------------------
+
+        // Histogram exit, at each chart-bar close. The exit itself is done on the 1m bar that
+        // closes with this chart bar (processed after it), and fills at the next 1m open.
+        private void CheckHistExit()
+        {
+            if (HistExitPct <= 0 || activeMacd == null || Position.MarketPosition == MarketPosition.Flat
+                || exitPending || entryTime == DateTime.MinValue) return;
+            double h = tradeDir * activeMacd.Hist;
+            if (h > 0)
+            {
+                tradeSawSide = true;
+                if (h <= activeMacd.HistMax * HistExitPct / 100) histExitDue = true;
+            }
+            else if (tradeSawSide) histExitDue = true;
+        }
+
+        // Exits on each 1m bar close; the market exit fills at the next 1m open.
         private void ManagePosition()
         {
             if (Position.MarketPosition == MarketPosition.Flat || exitPending
                 || entryTime == DateTime.MinValue || string.IsNullOrEmpty(activeSignal)) return;
-            int dir = Position.MarketPosition == MarketPosition.Long ? 1 : -1;
-            bestPrice = dir > 0 ? Math.Max(bestPrice, Highs[MinuteSeries][0]) : Math.Min(bestPrice, Lows[MinuteSeries][0]);
-            double best = dir * (bestPrice - entryPrice);   // maximum favourable move, points
-            DateTime now = Times[MinuteSeries][0];
-
-            if (momentumExitDue) { ExitNow("MomentumEnd"); return; }
-
-            // Time exit, in every phase: the trade has not moved far enough in the allowed time.
-            if (EnableTimeExit && (now - entryTime).TotalMinutes >= TimeExitMinutes && best < TimeExitMinPoints)
-            { ExitNow("TimeExit"); return; }
-
-            // After target 2 the trailing stop manages the trade.
-            if (t2Hit) { TrailStop(dir); return; }
-
-            if (EnableTarget1 && !t1Hit && best >= Target1Points)
-            {
-                t1Hit = true;
-                MarkEvent("T1", dir);
-                MoveStop(entryPrice + dir * (Target1Points - Target1StopBelow), dir, "T1StopExit");
-                if (exitPending) return;
-            }
-            if (EnableTarget2 && best >= Target2Points)
-            {
-                t2Hit = true;
-                MarkEvent("T2", dir);
-                TrailStop(dir);
-            }
+            int b = MinuteSeries;
+            bestPrice = tradeDir > 0 ? Math.Max(bestPrice, Highs[b][0]) : Math.Min(bestPrice, Lows[b][0]);
+            if (histExitDue) ExitNow("HistExit");
+            else if (TimeExitMinutes > 0 && (Times[b][0] - entryTime).TotalMinutes >= TimeExitMinutes
+                && (TimeExitMinNATR <= 0 || tradeDir * (bestPrice - entryPrice) < TimeTarget()))
+                ExitNow("TimeExit");
         }
 
-        // Trailing stop TrailATR x chart ATR behind the best price since entry.
-        private void TrailStop(int dir)
+        // The move the time exit asks for, in points: TimeExitMinNATR % of the entry price.
+        private double TimeTarget()
         {
-            double a = atr[0];
-            if (a > 0 && !double.IsInfinity(a))
-                MoveStop(bestPrice - dir * TrailATR * a, dir, "TrailExit");
-        }
-
-        // Moves the stop only in the trade's favour. If the new stop would already be at or
-        // through the market, exit at market instead of placing an invalid stop order.
-        private void MoveStop(double price, int dir, string marketExitName)
-        {
-            double stop = Instrument.MasterInstrument.RoundToTickSize(
-                dir > 0 ? Math.Floor(price / TickSize) * TickSize : Math.Ceiling(price / TickSize) * TickSize);
-            if (!double.IsNaN(currentStop) && dir * (stop - currentStop) <= 0) return;
-            double close = Closes[MinuteSeries][0];
-            double reference = State == State.Realtime
-                ? (dir > 0 ? Math.Min(close, GetCurrentBid()) : Math.Max(close, GetCurrentAsk())) : close;
-            if (dir * (reference - stop) <= 0) { ExitNow(marketExitName); return; }
-            SubmitStop(stop, Position.Quantity);
-        }
-
-        // The stop is a stop-market exit order on the 1m series, live until cancelled, so a
-        // backtest checks it against every 1m bar (fill at the stop, or at the 1m open if
-        // price gaps through it). Submitting it again under the same name moves it.
-        // (SetStopLoss was checked only on the chart's own bars, e.g. every 15 minutes.)
-        private void SubmitStop(double price, int quantity)
-        {
-            if (quantity <= 0 || string.IsNullOrEmpty(activeSignal)) return;
-            Order order = tradeDir > 0 ? ExitLongStopMarket(MinuteSeries, true, quantity, price, stopName, activeSignal)
-                                       : ExitShortStopMarket(MinuteSeries, true, quantity, price, stopName, activeSignal);
-            if (order != null) stopOrder = order;
-            currentStop = price;
-        }
-
-        private void CancelStop()
-        {
-            if (stopOrder != null && !Order.IsTerminalState(stopOrder.OrderState)) CancelOrder(stopOrder);
+            return entryPrice * TimeExitMinNATR / 100;
         }
 
         // A percentage of the trade's contracts, rounded to whole contracts (a half rounds down).
@@ -821,10 +878,10 @@ namespace NinjaTrader.NinjaScript.Strategies
         // Partial sales: limit orders on the 1m series, live until filled or cancelled.
         private void SubmitPartials()
         {
-            double[] points = { Partial1Points, Partial2Points };
+            double[] points = { entryPrice * Partial1NATR / 100, entryPrice * Partial2NATR / 100 };
             for (int i = 0; i < 2; i++)
             {
-                if (partialQuantity[i] <= 0) continue;
+                if (partialQuantity[i] <= 0 || (partialOrders[i] != null && !Order.IsTerminalState(partialOrders[i].OrderState))) continue;
                 double price = Instrument.MasterInstrument.RoundToTickSize(entryPrice + tradeDir * points[i]);
                 Order order = tradeDir > 0
                     ? ExitLongLimit(MinuteSeries, true, partialQuantity[i], price, PartialName(i), activeSignal)
@@ -839,41 +896,56 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (order != null && !Order.IsTerminalState(order.OrderState)) CancelOrder(order);
         }
 
-        // Market exit; the working stop and partial sales are cancelled first so both cannot fill.
+        private string StopName { get { return "Stop_" + tradeNumber; } }
+
+        // Stop loss: a stop market order on the 1m series. Submitting it again under the same
+        // name changes it (here: its quantity after a partial sale).
+        private void SubmitStop(int quantity)
+        {
+            if (quantity <= 0 || double.IsNaN(currentStop) || string.IsNullOrEmpty(activeSignal)) return;
+            Order order = tradeDir > 0 ? ExitLongStopMarket(MinuteSeries, true, quantity, currentStop, StopName, activeSignal)
+                                       : ExitShortStopMarket(MinuteSeries, true, quantity, currentStop, StopName, activeSignal);
+            if (order != null) stopOrder = order;
+        }
+
+        private void CancelStop()
+        {
+            if (stopOrder != null && !Order.IsTerminalState(stopOrder.OrderState)) CancelOrder(stopOrder);
+        }
+
+        // Market exit of what is left; the partial sales and the stop are cancelled first so
+        // they cannot fill as well.
         private void ExitNow(string name)
         {
             exitPending = true;
-            CancelStop();
             CancelPartials();
+            CancelStop();
             if (Position.MarketPosition == MarketPosition.Long) ExitLong(MinuteSeries, Position.Quantity, name, activeSignal);
             else ExitShort(MinuteSeries, Position.Quantity, name, activeSignal);
         }
 
-        private void MarkEvent(string text, int dir)
-        {
-            if (ChartControl == null) return;
-            Draw.Text(this, "DM_" + text + "_" + tradeNumber, false, text, Times[MinuteSeries][0],
-                dir > 0 ? Highs[MinuteSeries][0] : Lows[MinuteSeries][0], dir * 12, Brushes.RoyalBlue,
-                new SimpleFont("Arial", 9), System.Windows.TextAlignment.Center,
-                Brushes.Transparent, Brushes.Transparent, 0);
-        }
-
         private void ResetTrade()
         {
-            exitPending = t1Hit = t2Hit = momentumEnded = momentumExitDue = false;
+            exitPending = histExitDue = tradeSawSide = false;
+            if (partialOrders != null) partialOrders[0] = partialOrders[1] = null;   // cancelled before, when flat
+            stopOrder = null;
+            currentStop = double.NaN;
             entryTime = DateTime.MinValue;
-            entryPrice = bestPrice = currentStop = double.NaN;
+            entryPrice = bestPrice = double.NaN;
             exportBars = 0;
             exportEntryQty = exportEntryValue = exportExitQty = exportExitValue = 0;
             exportMfe = exportMae = 0;
             exportEntryAtr = double.NaN;
-            ctxArea = ctxCrossAge = ctxSmaDistAtr = ctxAtrRatio = ctxSlope = ctxBBWidth = ctxER = ctxF1Points = ctxF1Rel = ctxF1Natr = ctxBBChange = double.NaN;
-            ctxStack = false;
             exportExitTime = DateTime.MinValue;
             exportExitName = null;
+            ctxArea = ctxCrossAge = ctxSmaDistAtr = ctxAtrRatio = ctxSlope = ctxNatr1 = ctxNatr2 = double.NaN;
+            ctxStack = false;
+            ctxAgainst1h = ctxAgainst4h = -1;
+            ctx3mRise = -1;
+            ctx3mSide = false;
         }
 
-        // The first entry fill starts the trade clock and sets the reference prices.
+        // The first entry fill starts the trade clock.
         protected override void OnExecutionUpdate(Execution execution, string executionId, double price,
             int quantity, MarketPosition marketPosition, string orderId, DateTime time)
         {
@@ -887,23 +959,17 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     entryTime = time;
                     entryPrice = bestPrice = price;
-                    exportEntryAtr = atr != null && CurrentBars[0] >= ATRPeriod ? atr[0] : double.NaN;
-                    if (EnableStopLoss && !UseMomentumEnd)
-                    {
-                        // Points until the ATR exists.
-                        bool useAtr = StopType == DornellStopType.ATR && CurrentBars[0] >= StopATRPeriod && atrStop[0] > 0;
-                        double distance = StopType == DornellStopType.NATR ? entryPrice * StopNATR / 100
-                            : useAtr ? StopATR * atrStop[0] : StopPoints;
-                        currentStop = Instrument.MasterInstrument.RoundToTickSize(entryPrice - tradeDir * distance);
-                    }
+                    exportEntryAtr = CurrentBars[0] >= ResearchATRPeriod ? atr[0] : double.NaN;
+                    if (StopNATR > 0)
+                        currentStop = Instrument.MasterInstrument.RoundToTickSize(entryPrice - tradeDir * entryPrice * StopNATR / 100);
                 }
-                // Place the stop on the first fill; a partial fill resizes it.
-                if (!double.IsNaN(currentStop)) SubmitStop(currentStop, execution.Order.Filled);
+                // The stop is placed on the first fill; a later partial fill resizes it.
+                SubmitStop(execution.Order.Filled);
                 if (execution.Order.Filled >= execution.Order.Quantity) SubmitPartials();
             }
             else if (entryTime != DateTime.MinValue && (action == OrderAction.Sell || action == OrderAction.BuyToCover))
             {
-                // Any closing fill of the open trade (stop, market exit, session close).
+                // Any closing fill of the open trade (partial sale, market exit, session close).
                 exportExitQty += quantity;
                 exportExitValue += price * quantity;
                 exportExitTime = time;
@@ -911,7 +977,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 // After a partial sale the stop covers only the contracts that are left.
                 int left = (int)(exportEntryQty - exportExitQty);
                 if ((exportExitName == PartialName(0) || exportExitName == PartialName(1))
-                    && left > 0 && !exitPending && stopOrder != null) SubmitStop(currentStop, left);
+                    && left > 0 && !exitPending && stopOrder != null) SubmitStop(left);
             }
         }
 
@@ -922,23 +988,41 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (order.Name == activeSignal
                 && (orderState == OrderState.Filled || orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
                 entryPending = false;
-            if (order.Name == stopName)
-                stopOrder = Order.IsTerminalState(orderState) ? null : order;
             for (int i = 0; i < 2; i++)
                 if (order.Name == PartialName(i)) partialOrders[i] = Order.IsTerminalState(orderState) ? null : order;
+            if (order.Name == StopName) stopOrder = Order.IsTerminalState(orderState) ? null : order;
             // A market exit that was not filled may be tried again.
-            if ((order.Name == "TimeExit" || order.Name == "MomentumEnd" || order.Name == "T1StopExit" || order.Name == "TrailExit")
-                && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
+            if ((order.Name == "TimeExit" || order.Name == "HistExit") && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
                 exitPending = false;
         }
 
         // Whatever closed the position (stop, market exit, session close), start clean.
         protected override void OnPositionUpdate(Position position, double averagePrice, int quantity, MarketPosition marketPosition)
         {
-            if (marketPosition == MarketPosition.Flat) { CancelStop(); CancelPartials(); ExportTrade(); ResetTrade(); }
+            if (marketPosition == MarketPosition.Flat) { CancelPartials(); CancelStop(); ExportTrade(); ResetTrade(); }
         }
 
         // ---- Research export -------------------------------------------------------
+
+        // Conditions at the entry decision, from completed chart bars only.
+        private void RecordEntryContext(int direction)
+        {
+            TurnSide side = direction > 0 ? activeMacd.Up : activeMacd.Down;
+            ctxArea = AreaFromTurn ? side.Area : activeMacd.Area;
+            ctxCrossAge = AreaFromTurn ? side.Age : activeMacd.CrossAge;   // AreaFromTurn: bars since the low/high
+            double a = CurrentBars[0] >= ResearchATRPeriod ? atr[0] : double.NaN;
+            ctxSmaDistAtr = a > 0 && CurrentBars[0] >= SMAChartPeriod - 1 ? (Closes[0][0] - tfSma[0][0]) / a : double.NaN;
+            ctxAtrRatio = a > 0 && CurrentBars[0] >= ResearchATRPeriod + 100 && atrAverage[0] > 0 ? a / atrAverage[0] : double.NaN;
+            ctxStack = SMACheck(direction, true, true) == null;
+            ctxAgainst1h = direction > 0 ? below1h : above1h;
+            ctxAgainst4h = direction > 0 ? below4h : above4h;
+            ctx3mRise = Macd3mRise(direction);
+            ctx3mSide = ctx3mRise >= 0 && direction * macd3m.Diff[0] > 0;
+            ctxSlope = CurrentBars[0] >= SMAChartPeriod - 1 + SlopeBars
+                ? (tfSma[0][0] - tfSma[0][SlopeBars]) / SlopeBars : double.NaN;
+            ctxNatr1 = CurrentBars[0] >= ATRFilterPeriod ? NATR(natr1Atr, 0) : double.NaN;
+            ctxNatr2 = CurrentBars[0] >= ATRFilter2Period ? NATR(natr2Atr, 0) : double.NaN;
+        }
 
         private void ExportOpen()
         {
@@ -952,9 +1036,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                 exportRunFolder = folder;
                 exportTradeCount = 0;
                 exportTrades = ExportFile(folder, "Trades",
-                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,t1_hit,t2_hit,contracts,atr_entry,area_bps,bars_since_cross,sma_dist_atr,sma_stack,atr_ratio,sma_slope_pts,bb_width_pts,efficiency_ratio,atr_f1_points,atr_f1_rel,atr_f1_natr,bb_width_change_pct");
+                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,contracts,atr_entry,area_atr_pct,bars_since_cross,sma_dist_atr,sma_stack,atr_ratio,sma_slope_pts,atr_f1_natr,atr_f2_natr,sma_against_1h_bars,sma_against_4h_bars,macd3m_on_side,macd3m_rise_bars");
                 exportPaths = ExportFile(folder, "TradePaths",
-                    "trade_id,time,bar,open,high,low,close,close_points,bar_best_points,bar_worst_points,mfe_points,mae_points,stop_price,t1_hit,t2_hit");
+                    "trade_id,time,bar,open,high,low,close,close_points,bar_best_points,bar_worst_points,mfe_points,mae_points");
                 using (StreamWriter parameters = ExportFile(folder, "Parameters", "parameter,value"))
                 {
                     foreach (PropertyInfo prop in GetType().GetProperties())
@@ -994,7 +1078,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 exportMfe = Math.Max(exportMfe, best);
                 exportMae = Math.Min(exportMae, worst);
                 ExportRow(exportPaths, tradeNumber, Times[b][0], exportBars, Opens[b][0], Highs[b][0], Lows[b][0], Closes[b][0],
-                    dir * (Closes[b][0] - entry), best, worst, exportMfe, exportMae, currentStop, t1Hit, t2Hit);
+                    dir * (Closes[b][0] - entry), best, worst, exportMfe, exportMae);
             });
         }
 
@@ -1005,14 +1089,13 @@ namespace NinjaTrader.NinjaScript.Strategies
             {
                 double entry = exportEntryValue / exportEntryQty, exit = exportExitValue / exportExitQty;
                 double points = tradeDir * (exit - entry);
-                string reason = exportExitName == PartialName(0) ? "Partial sale 1" : exportExitName == PartialName(1) ? "Partial sale 2"
-                    : exportExitName == stopName ? (t2Hit ? "Trailing stop" : t1Hit ? "T1 stop" : "Stop loss") : exportExitName;
                 ExportRow(exportTrades, tradeNumber, activeSignal, activeEntry, tradeDir,
-                    entryTime, entry, exportExitTime, exit, reason, points,
+                    entryTime, entry, exportExitTime, exit,
+                    exportExitName == PartialName(0) ? "Partial sale 1" : exportExitName == PartialName(1) ? "Partial sale 2" : exportExitName == StopName ? "Stop loss" : exportExitName, points,
                     points * exportEntryQty * Instrument.MasterInstrument.PointValue,
                     Math.Max(exportMfe, points), Math.Min(exportMae, points),
-                    (exportExitTime - entryTime).TotalMinutes, exportBars, t1Hit, t2Hit, (int)exportEntryQty, exportEntryAtr,
-                    ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxStack, ctxAtrRatio, ctxSlope, ctxBBWidth, ctxER, ctxF1Points, ctxF1Rel, ctxF1Natr, ctxBBChange);
+                    (exportExitTime - entryTime).TotalMinutes, exportBars, (int)exportEntryQty, exportEntryAtr,
+                    ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxStack, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2, ctxAgainst1h, ctxAgainst4h, ctx3mSide, ctx3mRise);
                 exportTradeCount++;
             });
         }
@@ -1089,49 +1172,35 @@ namespace NinjaTrader.NinjaScript.Strategies
             exportPaths = exportTrades = null;
         }
 
+        // ---- Chart info ------------------------------------------------------------
+
         private void DrawInfo()
         {
-            string text = string.Format("DornellMomentumStrategy: MACD ({0}/{1}/{2})\nMomentum: {3}\nArea since the {4} cross: {5:0.0} {8} (momentum starts at {6:0.0}{7})",
-                MACDFast, MACDSlow, MACDSmooth, MomentumText(areaMain),
-                areaMain.Hist < 0 ? "down" : "up", areaMain.Area, AreaStart,
-                EndBelow > 0 ? string.Format(", ends below {0:0.0}", EndBelow) : "", AreaUnit);
-            if (areaMain.State != 0)
-                text += string.Format("\nStarted {0} bars ago", CurrentBar - areaMain.Bar)
-                    + (EndStopOn ? string.Format(", ends on a close {0} {1:0.00} ({2} stop)", areaMain.State > 0 ? "below" : "above", MomentumStop(areaMain), EndStopNATR > 0 ? "NATR" : "ATR") : "");
-            text += AreaInfo(areaMid) + AreaInfo(areaSlow);
-            text += ATRFilterInfo(1, atrFilter, ATRFilterPeriod, MinATR, MaxATR, 1, 1, ATRFilterUnit);
-            double bbw = BBWidth();
-            text += string.Format("\nBollinger width ({0}, {1}) over {2} bars: {3:0.00} points{4}", BBPeriod, BBStdDev, BBWidthBars, bbw,
-                MinBBWidth <= 0 && MaxBBWidth <= 0 ? " (off)" : BBRejection() != null ? " (no entries)" : "");
-            text += string.Format("\nBollinger width change over {0} bars: {1:+0.0;-0.0;0.0}%{2}", BBShrinkBars, BBWidthChangePct(),
-                MaxBBShrinkPct <= 0 ? " (off)" : BBShrinkRejection() != null ? " (no entries)" : "");
-            text += string.Format("\nEfficiency ratio over {0} bars: {1:+0.00;-0.00;0.00}{2}", ERBars, EfficiencyRatio(),
-                MaxER <= 0 ? " (off)" : ERRejection() != null ? " (no entries)" : "");
-            text += ATRFilterInfo(2, atrFilter2, ATRFilter2Period, MinATR2, MaxATR2, ATRFilter2Windows, ATRFilter2Interval, ATRFilter2Unit);
-            text += string.Format("\nMACD 15m histogram: {0:+0.000;-0.000;0.000}", macdHist);
+            string text = "DornellMomentumStrategy v2 (area in % of ATR " + AreaATRPeriod + ")"
+                + AreaInfo(areaMain) + AreaInfo(areaMid) + AreaInfo(areaSlow)
+                + NATRFilterInfo(1, natr1Atr, ATRFilterPeriod, MinNATR, MaxNATR, 1, 1)
+                + NATRFilterInfo(2, natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval);
             if (Position.MarketPosition != MarketPosition.Flat)
-                text += string.Format("\nPosition ({8}): {0} {1} @ {2:0.00}, stop {3}, best {4:+0.00;-0.00} pts, T1 {5}, T2 {6}, time check {7:HH:mm}",
-                    Position.MarketPosition, Position.Quantity, entryPrice,
-                    double.IsNaN(currentStop) ? (UseMomentumEnd ? "at momentum end" : "none") : currentStop.ToString("0.00"),
-                    (Position.MarketPosition == MarketPosition.Long ? 1 : -1) * (bestPrice - entryPrice),
-                    t1Hit ? "hit" : "-", t2Hit ? "hit, trailing" : "-", entryTime.AddMinutes(TimeExitMinutes),
-                    activeEntry);
+                text += string.Format("\nPosition ({0}): {1} {2} @ {3:0.00}, best {4:+0.00;-0.00;0.00} pts", activeEntry,
+                    Position.MarketPosition, Position.Quantity, entryPrice, tradeDir * (bestPrice - entryPrice))
+                    + (TimeExitMinutes > 0 ? string.Format(", time exit {0:HH:mm} unless +{1:0.00} pts", entryTime.AddMinutes(TimeExitMinutes), TimeTarget()) : "");
             Draw.TextFixed(this, "DM_Info", text, TextPosition.BottomLeft, Brushes.Black,
                 new SimpleFont("Arial", 11), Brushes.Gray, Brushes.White, 85);
         }
 
-        private static string MomentumText(MacdArea m) { return m.State > 0 ? "UP" : m.State < 0 ? "DOWN" : "none"; }
-
         private string AreaInfo(MacdArea m)
         {
-            return string.Format("\n{0}: momentum {1}, area since the {2} cross {3:0.0} {5} (starts at {4:0.0})",
-                m.Name, MomentumText(m), m.Hist < 0 ? "down" : "up", m.Area, m.Start, AreaUnit);
+            if (AreaFromTurn)
+                return string.Format("\n{0}: momentum {1}, area up {2:0.0} (from low {3:0.0}), down {4:0.0} (from high {5:0.0}), starts at {6:0.0}",
+                    m.Name, m.State > 0 ? "UP" : m.State < 0 ? "DOWN" : "none", m.Up.Area, m.Up.Line, m.Down.Area, -m.Down.Line, m.Start);
+            return string.Format("\n{0}: momentum {1}, area since the {2} cross {3:0.0} (starts at {4:0.0})",
+                m.Name, m.State > 0 ? "UP" : m.State < 0 ? "DOWN" : "none", m.Hist < 0 ? "down" : "up", m.Area, m.Start);
         }
 
-        private string ATRFilterInfo(int number, ATR indicator, int period, double min, double max, int windows, int interval, DornellATRUnit unit)
+        private string NATRFilterInfo(int number, ATR indicator, int period, double min, double max, int windows, int interval)
         {
-            string rejection = ATRCheck(indicator, period, min, max, windows, interval, unit);
-            return string.Format("\nATR filter {0}, ATR({1}): {2}{3}", number, period, ATRText(ATRInUnit(indicator, 0, unit), unit),
+            string rejection = NATRCheck(indicator, period, min, max, windows, interval);
+            return string.Format("\nNATR filter {0}, ATR({1}): {2:0.000}%{3}", number, period, NATR(indicator, 0),
                 min <= 0 && max <= 0 ? " (off)" : rejection != null ? " (no entries: " + rejection + ")" : "");
         }
 
@@ -1152,71 +1221,56 @@ namespace NinjaTrader.NinjaScript.Strategies
         public int MACDSmooth { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "All MACDs: measure the area in % of ATR (off = bps of price)", GroupName = "02 - Momentum start", Order = 0)]
-        public bool AreaInATR { get; set; }
-
-        [NinjaScriptProperty]
         [Range(1, 10000)]
-        [Display(Name = "All MACDs: ATR length for that (chart bars)", GroupName = "02 - Momentum start", Order = 1)]
+        [Display(Name = "All MACDs: ATR length of the area (chart bars)", Description = "The area is measured in % of this ATR.", GroupName = "02 - Momentum start", Order = 0)]
         public int AreaATRPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.1, 10000.0)]
-        [Display(Name = "Main MACD: start when the area reaches (bps, or % of ATR)", GroupName = "02 - Momentum start", Order = 2)]
+        [Range(0.0, 10000.0)]
+        [Display(Name = "Main MACD: start when the area reaches (% of ATR; 0 = at the zero cross)", Description = "0: the momentum starts on the bar the histogram crosses zero (with AreaFromTurn: once its side has a line). Use the minimum entry area in 04 - Entries to require a strong first bar.", GroupName = "02 - Momentum start", Order = 1)]
         public double AreaStart { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 1000.0)]
-        [Display(Name = "Main MACD: fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 3)]
+        [Display(Name = "Main MACD: fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 2)]
         public double AreaHalfLife { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.1, 10000.0)]
-        [Display(Name = "MACD 10/72/10: start when the area reaches (bps, or % of ATR)", GroupName = "02 - Momentum start", Order = 4)]
+        [Range(0.0, 10000.0)]
+        [Display(Name = "MACD 10/72/10: start when the area reaches (% of ATR; 0 = at the zero cross)", Description = "0: the momentum starts on the bar the histogram crosses zero (with AreaFromTurn: once its side has a line). Use the minimum entry area in 04 - Entries to require a strong first bar.", GroupName = "02 - Momentum start", Order = 3)]
         public double AreaMidStart { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 1000.0)]
-        [Display(Name = "MACD 10/72/10: fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 5)]
+        [Display(Name = "MACD 10/72/10: fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 4)]
         public double AreaMidHalfLife { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.1, 10000.0)]
-        [Display(Name = "MACD 20/144/20: start when the area reaches (bps, or % of ATR)", GroupName = "02 - Momentum start", Order = 6)]
+        [Range(0.0, 10000.0)]
+        [Display(Name = "MACD 20/144/20: start when the area reaches (% of ATR; 0 = at the zero cross)", Description = "0: the momentum starts on the bar the histogram crosses zero (with AreaFromTurn: once its side has a line). Use the minimum entry area in 04 - Entries to require a strong first bar.", GroupName = "02 - Momentum start", Order = 5)]
         public double AreaSlowStart { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 1000.0)]
-        [Display(Name = "MACD 20/144/20: fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 7)]
+        [Display(Name = "MACD 20/144/20: fade, bars until a bar counts half (0 = off)", GroupName = "02 - Momentum start", Order = 6)]
         public double AreaSlowHalfLife { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "All MACDs: deduct bars where the histogram shrinks", GroupName = "02 - Momentum start", Order = 8)]
+        [Display(Name = "All MACDs: deduct bars where the histogram shrinks", GroupName = "02 - Momentum start", Order = 7)]
         public bool AreaDeduct { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.0, 100.0)]
-        [Display(Name = "ATR stop: x ATR behind the best price (0 = off)", GroupName = "03 - Momentum end", Order = 0)]
-        public double EndStopATR { get; set; }
+        [Display(Name = "All MACDs: measure the area from the last low/high instead of zero", Description = "Long: the zero line is the lowest histogram bar below zero, so the area starts when the histogram turns up and keeps counting through the cross. A new low resets it. Short: the mirror. EndHist still uses the real histogram above (long) / below (short) zero.", GroupName = "02 - Momentum start", Order = 8)]
+        public bool AreaFromTurn { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.0, 10.0)]
-        [Display(Name = "NATR stop: % of price behind the best price (0 = use the ATR stop)", Description = "When above 0 it replaces the ATR stop: a bar closing more than this % of the price at the start behind the best price ends the momentum. 0.3 = 21 points at 7000, 13.5 points at 4500.", GroupName = "03 - Momentum end", Order = 1)]
-        public double EndStopNATR { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 500)]
-        [Display(Name = "ATR length (also used by the trailing stop)", GroupName = "03 - Momentum end", Order = 2)]
-        public int ATRPeriod { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, double.MaxValue)]
-        [Display(Name = "Area shrinks below (bps, or % of ATR; 0 = off)", GroupName = "03 - Momentum end", Order = 3)]
-        public double EndBelow { get; set; }
+        [Range(0, 1000)]
+        [Display(Name = "All MACDs: start area must be reached within (chart bars from the cross; 1 = the cross bar; 0 = no limit)", Description = "Not reached within that many bars: no momentum for that stretch (no area entry, no shading). With AreaFromTurn counted from the low/high.", GroupName = "02 - Momentum start", Order = 9)]
+        public int AreaStartMaxBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Histogram shrinks to % of its largest bar (0 = off)", GroupName = "03 - Momentum end", Order = 4)]
+        [Display(Name = "Histogram shrinks to % of its largest bar (0 = off)", GroupName = "03 - Momentum end", Order = 0)]
         public double EndHist { get; set; }
 
         [NinjaScriptProperty]
@@ -1245,367 +1299,267 @@ namespace NinjaTrader.NinjaScript.Strategies
         public bool EnableSlowEntries { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0, 500)]
-        [Display(Name = "Area entries: wait (chart bars; 0 = enter at once)", GroupName = "04 - Entries", Order = 6)]
-        public int AreaEntryDelayBars { get; set; }
+        [Display(Name = "ROC entry: main MACD cross", Description = "After a zero cross of the main MACD histogram, enter when price moved at least the ROC below over the ROC bars, checked from the bar after the cross for the window bars.", GroupName = "04 - Entries", Order = 6)]
+        public bool EnableRocEntry { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Cross entry: 15m MACD zero cross", GroupName = "04 - Entries", Order = 7)]
-        public bool EnableCrossEntries { get; set; }
+        [Range(1, 200)]
+        [Display(Name = "ROC entry: rate of change over (chart bars)", GroupName = "04 - Entries", Order = 7)]
+        public int RocBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "ROC entry: at least (% of price, in the cross's direction)", Description = "At 7000: 0.1 = 7 points.", GroupName = "04 - Entries", Order = 8)]
+        public double RocMinPct { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 200)]
+        [Display(Name = "ROC entry: keep checking for (chart bars after the cross)", GroupName = "04 - Entries", Order = 9)]
+        public int RocWindowBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10.0)]
+        [Display(Name = "Pullback entry: limit order x ATR(14) from the trigger close (0 = at market)", Description = "Long: a limit order this many ATR below the close of the bar that triggered the entry; short: above. All entries.", GroupName = "04 - Entries", Order = 10)]
+        public double EntryPullbackATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "Pullback entry: valid for (chart bars)", Description = "Not filled within this many chart bars after the trigger: cancelled, no trade.", GroupName = "04 - Entries", Order = 11)]
+        public int EntryPullbackBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "3m MACD timing: wait until the 3m histogram crosses 0, or turns after a dip on the trade's side of 0", Description = "MACD of 3-minute bars with the main MACD lengths, checked at each 3m bar close after the entry triggered. Long: crosses above 0, or above 0 it fell for n bars in a row and now rises. Short the mirror. All entries.", GroupName = "04 - Entries", Order = 12)]
+        public bool EnableMacd3mTiming { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "3m MACD timing: dip of at least (3m bars falling in a row, long / rising, short)", GroupName = "04 - Entries", Order = 13)]
+        public int Macd3mDipBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "3m MACD timing: valid for (chart bars; then no trade)", GroupName = "04 - Entries", Order = 14)]
+        public int Macd3mValidBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10000.0)]
+        [Display(Name = "Area entries: minimum area on the entry bar (% of ATR; 0 = off)", Description = "When the area on the bar the entry is decided is below this, that momentum is skipped. E.g. start 15, minimum 24: only momentum that passes the start with a strong bar is traded.", GroupName = "04 - Entries", Order = 15)]
+        public double AreaEntryMinArea { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, 2359)]
+        [Display(Name = "Entry time block: no entries from (HHMM, chart time)", Description = "All entries. Same value in from and to = off. May span midnight, e.g. 2200 to 0100.", GroupName = "04 - Entries", Order = 16)]
+        public int NoEntryFrom { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, 2359)]
+        [Display(Name = "Entry time block: until (HHMM, not including)", GroupName = "04 - Entries", Order = 17)]
+        public int NoEntryTo { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "ATR filter 1: length (chart bars)", GroupName = "05 - Volatility filters", Order = 0)]
+        [Display(Name = "NATR filter 1: ATR length (chart bars)", GroupName = "05 - NATR filters", Order = 0)]
         public int ATRFilterPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "ATR filter 1: unit", Description = "Points; Relative = ATR / ATR over the long length below (1 = normal); NATR = ATR / close x 100 (% of price).", GroupName = "05 - Volatility filters", Order = 1)]
-        public DornellATRUnit ATRFilterUnit { get; set; }
+        [Range(0.0, 100.0)]
+        [Display(Name = "NATR filter 1: minimum (% of price; 0 = off)", Description = "NATR = ATR / close x 100. At 7000: 0.1 = 7 points of ATR.", GroupName = "05 - NATR filters", Order = 1)]
+        public double MinNATR { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.0, 10000.0)]
-        [Display(Name = "ATR filter 1: minimum (in its unit; 0 = off)", GroupName = "05 - Volatility filters", Order = 2)]
-        public double MinATR { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 10000.0)]
-        [Display(Name = "ATR filter 1: maximum (in its unit; 0 = off)", GroupName = "05 - Volatility filters", Order = 3)]
-        public double MaxATR { get; set; }
+        [Range(0.0, 100.0)]
+        [Display(Name = "NATR filter 1: maximum (% of price; 0 = off)", GroupName = "05 - NATR filters", Order = 2)]
+        public double MaxNATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 500)]
-        [Display(Name = "ATR filter 2: length (chart bars)", GroupName = "05 - Volatility filters", Order = 4)]
+        [Display(Name = "NATR filter 2: ATR length (chart bars)", GroupName = "05 - NATR filters", Order = 3)]
         public int ATRFilter2Period { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "ATR filter 2: unit", Description = "Points; Relative = ATR / ATR over the long length below (1 = normal); NATR = ATR / close x 100 (% of price).", GroupName = "05 - Volatility filters", Order = 5)]
-        public DornellATRUnit ATRFilter2Unit { get; set; }
+        [Range(0.0, 100.0)]
+        [Display(Name = "NATR filter 2: minimum (% of price; 0 = off)", GroupName = "05 - NATR filters", Order = 4)]
+        public double MinNATR2 { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 10000)]
-        [Display(Name = "Relative unit: long ATR length (chart bars)", GroupName = "05 - Volatility filters", Order = 10)]
-        public int RelativeATRPeriod { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 10000.0)]
-        [Display(Name = "ATR filter 2: minimum (in its unit; 0 = off)", GroupName = "05 - Volatility filters", Order = 6)]
-        public double MinATR2 { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 10000.0)]
-        [Display(Name = "ATR filter 2: maximum (in its unit; 0 = off)", GroupName = "05 - Volatility filters", Order = 7)]
-        public double MaxATR2 { get; set; }
+        [Range(0.0, 100.0)]
+        [Display(Name = "NATR filter 2: maximum (% of price; 0 = off)", GroupName = "05 - NATR filters", Order = 5)]
+        public double MaxNATR2 { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 250)]
-        [Display(Name = "ATR filter 2: number of windows (1 = last closed bar only)", GroupName = "05 - Volatility filters", Order = 8)]
+        [Display(Name = "NATR filter 2: number of windows (1 = last closed bar only)", GroupName = "05 - NATR filters", Order = 6)]
         public int ATRFilter2Windows { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 250)]
-        [Display(Name = "ATR filter 2: interval between windows (chart bars)", GroupName = "05 - Volatility filters", Order = 9)]
+        [Display(Name = "NATR filter 2: interval between windows (chart bars)", GroupName = "05 - NATR filters", Order = 7)]
         public int ATRFilter2Interval { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Area entries: 15m SMA above (long) / below (short) the 1h SMA", GroupName = "06 - SMA filter", Order = 0)]
+        [Display(Name = "Entries: 15m SMA above (long) / below (short) the 1h SMA", GroupName = "06 - SMA filter", Order = 0)]
         public bool AreaSMA1h { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Area entries: 15m SMA above (long) / below (short) the 4h SMA", GroupName = "06 - SMA filter", Order = 1)]
+        [Display(Name = "Entries: 15m SMA above (long) / below (short) the 4h SMA", GroupName = "06 - SMA filter", Order = 1)]
         public bool AreaSMA4h { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Cross entry: 15m SMA above (long) / below (short) the 1h SMA", GroupName = "06 - SMA filter", Order = 2)]
-        public bool CrossSMA1h { get; set; }
+        [Range(0, 10000)]
+        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 1h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 1h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 2)]
+        public int SMA1hMaxBars { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Cross entry: 15m SMA above (long) / below (short) the 4h SMA", GroupName = "06 - SMA filter", Order = 3)]
-        public bool CrossSMA4h { get; set; }
+        [Range(0, 10000)]
+        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 4h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 4h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 3)]
+        public int SMA4hMaxBars { get; set; }
+
 
         [NinjaScriptProperty]
-        [Display(Name = "Main MACD entry: needs 10/72/10 area", GroupName = "07 - MACD area filter", Order = 0)]
-        public bool MainNeedsMid { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Main MACD entry: needs 20/144/20 area", GroupName = "07 - MACD area filter", Order = 1)]
-        public bool MainNeedsSlow { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "10/72/10 entry: needs main MACD area", GroupName = "07 - MACD area filter", Order = 2)]
-        public bool MidNeedsMain { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "10/72/10 entry: needs 20/144/20 area", GroupName = "07 - MACD area filter", Order = 3)]
-        public bool MidNeedsSlow { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "20/144/20 entry: needs main MACD area", GroupName = "07 - MACD area filter", Order = 4)]
-        public bool SlowNeedsMain { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "20/144/20 entry: needs 10/72/10 area", GroupName = "07 - MACD area filter", Order = 5)]
-        public bool SlowNeedsMid { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Cross entry: needs 10/72/10 area", GroupName = "07 - MACD area filter", Order = 6)]
-        public bool CrossNeedsMid { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Cross entry: needs 20/144/20 area", GroupName = "07 - MACD area filter", Order = 7)]
-        public bool CrossNeedsSlow { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Enable stop loss", GroupName = "08 - Stop loss", Order = 0)]
-        public bool EnableStopLoss { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Stop loss type", Description = "Points, ATR or NATR: a stop order. MomentumEnd: no stop order; exits at market when the momentum ends.", GroupName = "08 - Stop loss", Order = 1)]
-        public DornellStopType StopType { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.25, 1000.0)]
-        [Display(Name = "Type Points: points from entry", GroupName = "08 - Stop loss", Order = 2)]
-        public double StopPoints { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.1, 100.0)]
-        [Display(Name = "Type ATR: x ATR at entry", GroupName = "08 - Stop loss", Order = 3)]
-        public double StopATR { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 500)]
-        [Display(Name = "Type ATR: ATR length (chart bars)", GroupName = "08 - Stop loss", Order = 4)]
-        public int StopATRPeriod { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.01, 10.0)]
-        [Display(Name = "Type NATR: % of entry price", Description = "Stop distance in % of the entry price, like the NATR unit of the ATR filters: 0.2 = 14 points at 7000, 9 points at 4500.", GroupName = "08 - Stop loss", Order = 5)]
-        public double StopNATR { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Type MomentumEnd: keep holding while the 10/72/10 momentum is active", GroupName = "08 - Stop loss", Order = 6)]
-        public bool HoldOnMidArea { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Type MomentumEnd: keep holding while the 20/144/20 momentum is active", GroupName = "08 - Stop loss", Order = 7)]
-        public bool HoldOnSlowArea { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Enable target 1", GroupName = "09 - Target 1 (move stop)", Order = 0)]
-        public bool EnableTarget1 { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.25, 1000.0)]
-        [Display(Name = "Target 1 (points in profit)", GroupName = "09 - Target 1 (move stop)", Order = 1)]
-        public double Target1Points { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 1000.0)]
-        [Display(Name = "New stop: points below target 1", GroupName = "09 - Target 1 (move stop)", Order = 2)]
-        public double Target1StopBelow { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Enable target 2", GroupName = "10 - Target 2 (trailing stop)", Order = 0)]
-        public bool EnableTarget2 { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.25, 1000.0)]
-        [Display(Name = "Target 2 (points in profit)", GroupName = "10 - Target 2 (trailing stop)", Order = 1)]
-        public double Target2Points { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.1, 100.0)]
-        [Display(Name = "Trailing distance (x ATR)", GroupName = "10 - Target 2 (trailing stop)", Order = 2)]
-        public double TrailATR { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 100.0)]
-        [Display(Name = "Partial sale 1: sell (% of the contracts; 0 = off)", GroupName = "11 - Partial sales", Order = 0)]
-        public double Partial1Percent { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.25, 1000.0)]
-        [Display(Name = "Partial sale 1: at (points in profit)", GroupName = "11 - Partial sales", Order = 1)]
-        public double Partial1Points { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 100.0)]
-        [Display(Name = "Partial sale 2: sell (% of the contracts; 0 = off)", GroupName = "11 - Partial sales", Order = 2)]
-        public double Partial2Percent { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.25, 1000.0)]
-        [Display(Name = "Partial sale 2: at (points in profit)", GroupName = "11 - Partial sales", Order = 3)]
-        public double Partial2Points { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Enable time exit", GroupName = "12 - Time exit", Order = 0)]
-        public bool EnableTimeExit { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 10000)]
-        [Display(Name = "After (minutes from entry)", GroupName = "12 - Time exit", Order = 1)]
+        [Range(0, 10000)]
+        [Display(Name = "Time exit: after (minutes from entry; 0 = off)", GroupName = "07 - Exits", Order = 0)]
         public int TimeExitMinutes { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0.25, 1000.0)]
-        [Display(Name = "Exit if best move has not reached (points)", GroupName = "12 - Time exit", Order = 2)]
-        public double TimeExitMinPoints { get; set; }
+        [Range(0.0, 100.0)]
+        [Display(Name = "Time exit: unless the best move reached (% of entry price, NATR; 0 = always exit)", Description = "At 7000: 0.1 = 7 points, 0.2 = 14 points.", GroupName = "07 - Exits", Order = 1)]
+        public double TimeExitMinNATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Histogram exit: at % of its largest bar (0 = off)", Description = "Exit when the histogram of the trade's MACD shrinks to this % of its largest bar since the real zero cross, or crosses zero against the trade. Checked at chart-bar closes.", GroupName = "07 - Exits", Order = 2)]
+        public double HistExitPct { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Partial sale 1: sell (% of the contracts; 0 = off)", GroupName = "07 - Exits", Order = 3)]
+        public double Partial1Percent { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.001, 10.0)]
+        [Display(Name = "Partial sale 1: at (NATR in profit, % of the entry price)", Description = "0.17 = 12 points at 7050.", GroupName = "07 - Exits", Order = 4)]
+        public double Partial1NATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Partial sale 2: sell (% of the contracts; 0 = off)", GroupName = "07 - Exits", Order = 5)]
+        public double Partial2Percent { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.001, 10.0)]
+        [Display(Name = "Partial sale 2: at (NATR in profit, % of the entry price)", Description = "0.34 = 24 points at 7050.", GroupName = "07 - Exits", Order = 6)]
+        public double Partial2NATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10.0)]
+        [Display(Name = "Stop loss: at (NATR against, % of the entry price; 0 = off)", Description = "A stop order this % of the entry price against the trade, e.g. 0.3 = 21 points at 7050. Placed when the entry fills; after a partial sale it covers the contracts left.", GroupName = "07 - Exits", Order = 7)]
+        public double StopNATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "Chart SMA: length", GroupName = "13 - Moving averages", Order = 0)]
+        [Display(Name = "Chart SMA: length", GroupName = "08 - Moving averages", Order = 0)]
         public int SMAChartPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Chart SMA: show", GroupName = "13 - Moving averages", Order = 1)]
+        [Display(Name = "Chart SMA: show", GroupName = "08 - Moving averages", Order = 1)]
         public bool ShowSMAChart { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "15m SMA: length", GroupName = "13 - Moving averages", Order = 2)]
+        [Display(Name = "15m SMA: length", GroupName = "08 - Moving averages", Order = 2)]
         public int SMA15mPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "15m SMA: show", GroupName = "13 - Moving averages", Order = 3)]
+        [Display(Name = "15m SMA: show", GroupName = "08 - Moving averages", Order = 3)]
         public bool ShowSMA15m { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "1h SMA: length", GroupName = "13 - Moving averages", Order = 4)]
+        [Display(Name = "1h SMA: length", GroupName = "08 - Moving averages", Order = 4)]
         public int SMA1hPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "1h SMA: show", GroupName = "13 - Moving averages", Order = 5)]
+        [Display(Name = "1h SMA: show", GroupName = "08 - Moving averages", Order = 5)]
         public bool ShowSMA1h { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "4h SMA: length", GroupName = "13 - Moving averages", Order = 6)]
+        [Display(Name = "4h SMA: length", GroupName = "08 - Moving averages", Order = 6)]
         public int SMA4hPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "4h SMA: show", GroupName = "13 - Moving averages", Order = 7)]
+        [Display(Name = "4h SMA: show", GroupName = "08 - Moving averages", Order = 7)]
         public bool ShowSMA4h { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show momentum shading", GroupName = "14 - Chart display", Order = 0)]
+        [Display(Name = "Show momentum shading", GroupName = "09 - Chart display", Order = 0)]
         public bool ShowShading { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 100)]
-        [Display(Name = "Shading opacity (%)", GroupName = "14 - Chart display", Order = 1)]
+        [Display(Name = "Shading opacity (%)", GroupName = "09 - Chart display", Order = 1)]
         public int ShadingOpacity { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show momentum labels", GroupName = "14 - Chart display", Order = 2)]
+        [Display(Name = "Show momentum labels", GroupName = "09 - Chart display", Order = 2)]
         public bool ShowLabels { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show rejected entries", GroupName = "14 - Chart display", Order = 3)]
+        [Display(Name = "Show rejected entries", GroupName = "09 - Chart display", Order = 3)]
         public bool ShowRejected { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show info box", GroupName = "14 - Chart display", Order = 4)]
+        [Display(Name = "Show info box", GroupName = "09 - Chart display", Order = 4)]
         public bool ShowInfo { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Export trades and trade paths (CSV)", GroupName = "15 - Research export", Order = 0)]
+        [Display(Name = "Export trades and trade paths (CSV)", GroupName = "10 - Research export", Order = 0)]
         public bool EnableExport { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 200)]
-        [Display(Name = "Chart SMA slope at entry: over (chart bars)", GroupName = "15 - Research export", Order = 6)]
-        public int SlopeBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(2, 200)]
-        [Display(Name = "Efficiency ratio filter: over (chart bars)", GroupName = "05 - Volatility filters", Order = 19)]
-        public int ERBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 1.0)]
-        [Display(Name = "Efficiency ratio filter: maximum, either direction (0 to 1; 0 = off)", GroupName = "05 - Volatility filters", Order = 20)]
-        public double MaxER { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(2, 200)]
-        [Display(Name = "Bollinger width filter: Bollinger length (chart bars)", GroupName = "05 - Volatility filters", Order = 11)]
-        public int BBPeriod { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.1, 10.0)]
-        [Display(Name = "Bollinger width filter: standard deviations", GroupName = "05 - Volatility filters", Order = 12)]
-        public double BBStdDev { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 200)]
-        [Display(Name = "Bollinger width filter: average over (chart bars)", GroupName = "05 - Volatility filters", Order = 13)]
-        public int BBWidthBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 10000.0)]
-        [Display(Name = "Bollinger width filter: minimum (points; 0 = off)", GroupName = "05 - Volatility filters", Order = 14)]
-        public double MinBBWidth { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 10000.0)]
-        [Display(Name = "Bollinger width filter: maximum (points; 0 = off)", GroupName = "05 - Volatility filters", Order = 15)]
-        public double MaxBBWidth { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "ATR filter 1 OR Bollinger width filter (one passing is enough)", GroupName = "05 - Volatility filters", Order = 16)]
-        public bool ATR1OrBB { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 250)]
-        [Display(Name = "Bollinger shrink filter: over (chart bars)", GroupName = "05 - Volatility filters", Order = 17)]
-        public int BBShrinkBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0.0, 100.0)]
-        [Display(Name = "Bollinger shrink filter: no entry if the width shrank more than (%; 0 = off)", GroupName = "05 - Volatility filters", Order = 18)]
-        public double MaxBBShrinkPct { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Export folder (empty = Documents\\NinjaTrader 8\\Research)", GroupName = "15 - Research export", Order = 1)]
+        [Display(Name = "Export folder (empty = Documents\\NinjaTrader 8\\Research)", GroupName = "10 - Research export", Order = 1)]
         public string ExportFolder { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Make trade-path chart when done (runs Python)", GroupName = "15 - Research export", Order = 2)]
+        [Display(Name = "Make trade-path chart when done (runs Python)", GroupName = "10 - Research export", Order = 2)]
         public bool RunPythonChart { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Python (python.exe)", GroupName = "15 - Research export", Order = 3)]
+        [Display(Name = "Python (python.exe)", GroupName = "10 - Research export", Order = 3)]
         public string PythonExe { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Chart script (Dornell_Trade_Paths.py)", GroupName = "15 - Research export", Order = 4)]
+        [Display(Name = "Chart script (Dornell_Trade_Paths.py)", GroupName = "10 - Research export", Order = 4)]
         public string PythonScript { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Chart options (e.g. --max-minutes 180 --type Area)", GroupName = "15 - Research export", Order = 5)]
+        [Display(Name = "Chart options (e.g. --max-minutes 180 --type Area)", GroupName = "10 - Research export", Order = 5)]
         public string PythonArgs { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 200)]
+        [Display(Name = "Chart SMA slope at entry: over (chart bars)", GroupName = "10 - Research export", Order = 6)]
+        public int SlopeBars { get; set; }
 
         // Used only by the optimizer fitness "Dornell: best within limits"
         // (OptimizationFitnesses/DornellLimits.cs); they do not change trading.
         [NinjaScriptProperty]
-        [Display(Name = "Rank by", GroupName = "16 - Optimizer limits", Order = 0)]
+        [Display(Name = "Rank by", GroupName = "11 - Optimizer limits", Order = 0)]
         public DornellOptimizeTarget OptTarget { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 1.0)]
-        [Display(Name = "Minimum R squared (0 to 1; 0 = off)", GroupName = "16 - Optimizer limits", Order = 1)]
+        [Display(Name = "Minimum R squared (0 to 1; 0 = off)", GroupName = "11 - Optimizer limits", Order = 1)]
         public double OptMinR2 { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Maximum probability (%; lower = less likely chance; 100 = off)", GroupName = "16 - Optimizer limits", Order = 2)]
+        [Display(Name = "Maximum probability (%; lower = less likely chance; 100 = off)", GroupName = "11 - Optimizer limits", Order = 2)]
         public double OptMaxProbability { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 100000)]
-        [Display(Name = "Minimum number of trades (0 = off)", GroupName = "16 - Optimizer limits", Order = 3)]
+        [Display(Name = "Minimum number of trades (0 = off)", GroupName = "11 - Optimizer limits", Order = 3)]
         public int OptMinTrades { get; set; }
         #endregion
     }

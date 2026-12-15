@@ -23,6 +23,12 @@ namespace NinjaTrader.NinjaScript.Indicators
     // more than EndStopATR x ATR(ATRPeriod) behind the best price since the momentum started (ATR fixed
     // at the start; 0 = off; with EndStopNATR above 0 instead EndStopNATR % of the close at the start), the area shrinks below EndBelow (0 = off), the histogram shrinks to
     // EndHist % of its largest bar since the cross (0 = off), or at the latest the next cross.
+    // With AreaFromTurn on, the area is measured from the last low (long) / high (short) instead of
+    // zero, as in DornellMomentumStrategy: it starts when the histogram turns, keeps counting
+    // through the cross, and resets on a new low/high or a new stretch beyond zero. Momentum then
+    // ends on that reset, when the other side starts, or on EndHist as usual (the real histogram,
+    // once it is on the momentum's side of zero);
+    // EndStopATR, EndStopNATR and EndBelow are not used.
     // The histogram bars turn from grey to the same colours. Dots mark the crosses; the number on each stretch
     // is the largest area it reached (for the newest stretch, so far).
     public class DornellPPOMACD : Indicator
@@ -37,6 +43,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         private Series<double> peak;    // the largest histogram bar since the cross
         private Series<double> age;     // bars since the last cross (0 = the cross bar)
         private Series<double> ended;   // 1 when this cross's momentum has ended by a rule (not a cross)
+        private Series<TurnSide> upSide, downSide;  // AreaFromTurn: the long and short side
 
         protected override void OnStateChange()
         {
@@ -56,6 +63,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 EndStopNATR = 0;
                 EndBelow = 0;
                 EndHist = 0;
+                AreaFromTurn = false;
                 ATRPeriod = 14;
                 ShowAreaNumbers = true;
 
@@ -77,6 +85,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                 peak = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 age = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 ended = new Series<double>(this, MaximumBarsLookBack.Infinite);
+                upSide = new Series<TurnSide>(this, MaximumBarsLookBack.Infinite);
+                downSide = new Series<TurnSide>(this, MaximumBarsLookBack.Infinite);
             }
         }
 
@@ -102,6 +112,39 @@ namespace NinjaTrader.NinjaScript.Indicators
 
             peak[0] = same ? Math.Max(peak[1], Math.Abs(hist)) : Math.Abs(hist);
 
+            if (AreaFromTurn)
+            {
+                // Same rule as DornellMomentumStrategy.UpdateTurnMomentum.
+                TurnSide up = CurrentBar > 0 && upSide[1] != null ? upSide[1].Copy() : new TurnSide(1);
+                TurnSide down = CurrentBar > 0 && downSide[1] != null ? downSide[1].Copy() : new TurnSide(-1);
+                int state = CurrentBar > 0 ? (int)momentum[1] : 0;
+                if (CurrentBar >= ready)
+                {
+                    up.Update(hist, before, AreaHalfLife, AreaDeduct);
+                    down.Update(hist, before, AreaHalfLife, AreaDeduct);
+                    if (state != 0)
+                    {
+                        TurnSide s = state > 0 ? up : down;
+                        if (s.JustReset) state = 0;
+                        else if (state * hist > 0 && Math.Abs(hist) <= peak[0] * EndHist / 100) { state = 0; s.Over = true; }
+                    }
+                    TurnSide next = null;
+                    foreach (TurnSide s in new[] { up, down })
+                        if (s.Dir != state && !s.Over && s.HasLine && s.Area >= AreaStart && (next == null || s.Area > next.Area)) next = s;
+                    if (next != null)
+                    {
+                        if (state != 0) (state > 0 ? up : down).Over = true;
+                        state = next.Dir;
+                    }
+                }
+                upSide[0] = up;
+                downSide[0] = down;
+                momentum[0] = state;
+                area[0] = up.AreaMax >= down.AreaMax ? up.AreaMax : -down.AreaMax;
+                PlotBrushes[0][0] = state > 0 ? Brushes.LimeGreen : state < 0 ? Brushes.Red : Brushes.DarkGray;
+                return;
+            }
+
             // Same rule as DornellMomentumStrategy.UpdateMomentum: momentum once per cross; after it
             // ends by a rule it does not start again until the next cross. The strategy starts
             // momentum only once ATR(ATRPeriod) has a value.
@@ -124,6 +167,50 @@ namespace NinjaTrader.NinjaScript.Indicators
                 stopDist[0] = EndStopNATR > 0 ? Close[0] * EndStopNATR / 100 : EndStopATR * atr[0];
             }
             PlotBrushes[0][0] = momentum[0] > 0 ? Brushes.LimeGreen : momentum[0] < 0 ? Brushes.Red : Brushes.DarkGray;
+        }
+
+        // Area measured from the last low (up side) or high (down side) instead of zero (AreaFromTurn).
+        // Up side: the line is the lowest histogram bar of the latest stretch below zero; down side: the
+        // highest bar of the latest stretch above zero. A new stretch, or a new low/high, moves the line
+        // and resets the area to 0; the zero cross itself does not. Each bar adds its height above the
+        // line, with fade and deduct as in the normal area.
+        private class TurnSide
+        {
+            public readonly int Dir;            // +1 up, -1 down
+            public bool HasLine;                // the histogram has been on the far side of zero at least once
+            public double Line;                 // the line, in the side's direction (0 or below)
+            public double Area, AreaMax;        // area above the line since it was set; its largest value
+                public double Prev;                 // the last bar's height above the line
+            public int Age = -1;                // bars since the line was set (-1 = the bar it was set on)
+            public bool Over;                   // this side's momentum has ended until the line resets
+            public bool JustReset, NewStretch;  // on this bar: the line was reset; because of a zero cross
+
+            public TurnSide(int dir) { Dir = dir; }
+
+            public TurnSide Copy() { return (TurnSide)MemberwiseClone(); }
+
+            public void Update(double hist, double prevHist, double halfLife, bool deduct)
+            {
+                double h = Dir * hist, p = Dir * prevHist;
+                NewStretch = h < 0 && !(p < 0);
+                JustReset = h < 0 && (NewStretch || !HasLine || h < Line);
+                if (JustReset)
+                {
+                    Line = h;
+                    HasLine = true;
+                    Area = AreaMax = Prev = 0;
+                    Age = -1;
+                    Over = false;
+                    return;
+                }
+                if (!HasLine) return;
+                double height = h - Line;
+                Age++;
+                double size = height * (halfLife > 0 ? Math.Pow(0.5, Age / halfLife) : 1);
+                Area += deduct && height < Prev ? -size : size;
+                AreaMax = Math.Max(AreaMax, Area);
+                        Prev = height;
+            }
         }
 
         protected override void OnRender(ChartControl chartControl, ChartScale chartScale)
@@ -269,6 +356,10 @@ namespace NinjaTrader.NinjaScript.Indicators
         [NinjaScriptProperty]
         [Display(Name = "Deduct bars where the histogram shrinks", GroupName = "02 - Momentum start", Order = 4)]
         public bool AreaDeduct { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Measure the area from the last low/high instead of zero", Description = "As in DornellMomentumStrategy (AreaFromTurn).", GroupName = "02 - Momentum start", Order = 5)]
+        public bool AreaFromTurn { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
