@@ -79,10 +79,31 @@ namespace NinjaTrader.NinjaScript.Strategies
     //                   entry fill, if the best move since entry (1m highs/lows) has not reached
     //                   TimeExitMinNATR % of the entry price (0 = exit regardless); checked on 1m
     //                   bar closes. A trade that reached it is not time-exited;
-    //   histogram exit  (HistExitPct, 0 = off) at a chart-bar close, when the histogram of the
+    //   histogram exit  (EnableHistExit, HistExitPct; 0 = off) at a chart-bar close, when the histogram of the
     //                   trade's MACD, on the trade's side of zero, is at most HistExitPct % of its
     //                   largest bar since the real zero cross, or has crossed zero against the
     //                   trade (only after it has been on the trade's side during the trade);
+    //   MACD slope exit (EnableSlopeExit, off by default) at a chart-bar close, when the slope of
+    //                   the trade's MACD line, in the trade's direction, is below SlopeExitValue:
+    //                   (MACD now - MACD SlopeExitBars bars ago) / SlopeExitBars, in % of the area
+    //                   ATR (AreaATRPeriod), the unit of the area and histogram; 0 = the MACD line
+    //                   has stopped rising (long) / falling (short);
+    //   hand-over to higher timeframes (07b, off by default; meant for a 15m chart): when the
+    //                   histogram or slope exit of the trade's MACD is due, the trade is kept if
+    //                   the next enabled higher timeframe passes HandoverCondition (its histogram
+    //                   still increasing, or above HandoverPeakPct % of its peak since the cross,
+    //                   or its MACD line still rising; in the trade's direction, against one bar
+    //                   of that timeframe ago) and, with HandoverSMAStacked, the SMAs are stacked
+    //                   in the trade's direction (long: 15m SMA above 1h SMA above 4h SMA). From
+    //                   then on only that timeframe's histogram exit counts; when it is due, the
+    //                   next timeframe is asked the same way; the last one exits. The higher
+    //                   timeframes are simulated on the chart bars: 1h = MACD 20/144/20, 4h =
+    //                   80/576/80 (4 and 16 chart bars per bar). Exit names: HistExit1h, HistExit4h.
+    //                   Hand-over stop (per timeframe, 0 = keep the current stop): at the hand-over
+    //                   the stop moves to the chart-bar close - k x ATR(HandoverStopATRPeriod) of
+    //                   the real 1h / 4h series, tighter or wider (HandoverStopNeverWiden:
+    //                   only tighter); with HandoverStopTrailing it then follows the highest
+    //                   (long) / lowest (short) chart-bar close since the hand-over, only forward;
     //   partial sales 1 and 2   sell Partial1Percent / Partial2Percent of the contracts with a
     //                   limit order Partial1NATR / Partial2NATR % of the entry price in profit
     //                   (0 % = off; e.g. 0.17 = 12 points at 7050), the price rounded to the
@@ -103,6 +124,14 @@ namespace NinjaTrader.NinjaScript.Strategies
     // Dropbox/Trading/NinjaTrader/Testscripts/Dornell_Trade_Paths.py plots the paths; with
     // "Make trade-path chart when done" on, the strategy runs it on its own export when the
     // backtest ends (State.Terminated), which also rebuilds the dashboard.
+    // When the exit of one level may hand the trade over to the next higher timeframe.
+    public enum DornellHandover
+    {
+        HistogramRising,        // its histogram is higher (in the trade's direction) than one bar of it ago
+        HistogramAbovePeak,     // its histogram is on the trade's side and above HandoverPeakPct % of its peak since the cross
+        MacdLineRising          // its MACD line is higher (in the trade's direction) than one bar of it ago
+    }
+
     public class DornellMomentumStrategy : Strategy
     {
         private const int MinuteSeries = 4;         // BarsArray[4]: orders and the time exit
@@ -126,8 +155,17 @@ namespace NinjaTrader.NinjaScript.Strategies
         private bool entryPending, exitPending;
         private Order entryOrder;           // the working entry order (limit order of a pullback entry)
         private int entryDeadline;          // chart bar at whose close an unfilled pullback entry is cancelled
-        private bool histExitDue;           // the histogram exit is due (done on the next 1m bar)
+        private string exitDue;             // name of the MACD exit that is due (done on the next 1m bar), or null
         private bool tradeSawSide;          // the trade's MACD histogram has been on the trade's side
+        // Exit hand-over: level 0 = the trade's MACD, 1 = 1h, 2 = 4h (simulated on the chart).
+        private MacdArea areaH4;            // MACD 80/576/80, the simulated 4h, for exits only
+        private MacdArea[] levelMacd;       // per level
+        private static readonly int[] LevelBars = { 1, 4, 16 };     // chart bars per bar of the level
+        private static readonly string[] LevelName = { "", "1h", "4h" };
+        private int exitLevel = -1;         // the level whose exits count now; -1 = not set yet
+        private bool levelSawSide;          // that level's histogram has been on the trade's side
+        private ATR[] stopAtr;              // per level: ATR(HandoverStopATRPeriod) of the real series, for the hand-over stop
+        private double trailRef = double.NaN;   // best chart-bar close since the hand-over (trailing hand-over stop)
         // 15m bars in a row the 15m SMA has been below / above the 1h and 4h SMA (SMA duration filter).
         private int below1h, above1h, below4h, above4h;
         private Order[] partialOrders;      // working limit orders of the two partial sales, null when none
@@ -154,7 +192,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double ctx15v1h, ctx15v4h, ctxClose1h, ctxClose4h, ctxSlope1h, ctxSlope4h, ctxRange1d;
         // Written to Parameters.csv so the dashboard shows when trading logic changed between
         // runs. Change it whenever entries, exits or the momentum signal change.
-        private const string CodeVersion = "2026-12-16 v2 cleanup (no ROC, 3m timing, area from low)";
+        private const string CodeVersion = "2026-12-20 v2 handover 1h/4h only, SMA stack condition, no HTF slope";
 
         protected override void OnStateChange()
         {
@@ -193,7 +231,19 @@ namespace NinjaTrader.NinjaScript.Strategies
                 AreaEntryMinArea = 0; EntryFrom = EntryTo = 0;
                 TimeExitMinutes = 90;
                 TimeExitMinNATR = 0.1;
+                EnableHistExit = true;
                 HistExitPct = 0;
+                EnableSlopeExit = false;
+                SlopeExitValue = 0;
+                SlopeExitBars = 1;
+                Htf1hOn = Htf4hOn = false;
+                HandoverSMAStacked = true;
+                HandoverCondition = DornellHandover.HistogramRising;
+                HandoverPeakPct = 50;
+                Htf1hStopATR = Htf4hStopATR = 0;
+                HandoverStopATRPeriod = 14;
+                HandoverStopTrailing = HandoverStopNeverWiden = false;
+                Htf1hHistExitPct = Htf4hHistExitPct = 20;
                 Partial1Percent = Partial2Percent = 0;
                 Partial1NATR = 0.17; Partial2NATR = 0.34;
                 StopNATR = 0;
@@ -244,6 +294,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 // Indicators keep only their last 256 values.
                 if ((ATRFilter2Windows - 1) * ATRFilter2Interval > 250)
                 { Print(Name + ": NATR filter 2 must not look back more than 250 bars. Strategy inactive."); valid = false; }
+                if (SlopeExitBars > 250)
+                { Print(Name + ": the MACD slope exit must not look back more than 250 chart bars. Strategy inactive."); valid = false; }
 
                 areaAtr = ATR(AreaATRPeriod);
                 natr1Atr = ATR(ATRFilterPeriod);
@@ -255,6 +307,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                 areaMain = NewArea("Area", MACDFast, MACDSlow, MACDSmooth, AreaStart, AreaHalfLife);
                 areaMid = NewArea("Area72", 10, 72, 10, AreaMidStart, AreaMidHalfLife);
                 areaSlow = NewArea("Area144", 20, 144, 20, AreaSlowStart, AreaSlowHalfLife);
+                areaH4 = NewArea("Area576", 80, 576, 80, 0, 0);
+                levelMacd = new[] { areaMain, areaSlow, areaH4 };
+                stopAtr = new[] { null, ATR(BarsArray[2], HandoverStopATRPeriod), ATR(BarsArray[3], HandoverStopATRPeriod) };
                 tradeNumber = 0;
                 below1h = above1h = below4h = above4h = 0;
                 activeSignal = activeEntry = null;
@@ -296,10 +351,12 @@ namespace NinjaTrader.NinjaScript.Strategies
             UpdateArea(areaMain);
             UpdateArea(areaMid);
             UpdateArea(areaSlow);
+            if (Htf4hOn) UpdateArea(areaH4);
             UpdateMomentum(areaMain);
             UpdateMomentum(areaMid);
             UpdateMomentum(areaSlow);
-            CheckHistExit();
+            CheckMacdExits();
+            TrailHandoverStop();
             CheckPullbackEntry();
             ProcessAreaEntry(areaMain, EnableAreaEntries);
             ProcessAreaEntry(areaMid, EnableMidEntries);
@@ -393,7 +450,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         // At the end of a stretch without an entry or a rejection label: why there was no entry.
         private void LabelStretch(MacdArea m)
         {
-            bool enabled = m == areaMain ? EnableAreaEntries : m == areaMid ? EnableMidEntries : EnableSlowEntries;
+            bool enabled = m == areaMain ? EnableAreaEntries : m == areaMid ? EnableMidEntries : m == areaSlow && EnableSlowEntries;
             if (m.StretchDone || !enabled || !DirectionOn(m.StretchDir)) return;
             DrawRejected(m.Entry, m.StretchDir, m.StretchSkip ?? string.Format("area {0:0}/{1:0}", m.StretchArea, m.Start)
                 + (m.StretchSkip == null && AreaStartMaxBars > 0 ? " in " + AreaStartMaxBars + " bars" : ""), 1);
@@ -629,20 +686,136 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         // ---- Exits ------------------------------------------------------------------
 
-        // Histogram exit, at each chart-bar close. The exit itself is done on the 1m bar that
-        // closes with this chart bar (processed after it), and fills at the next 1m open.
-        private void CheckHistExit()
+        // MACD exits, at each chart-bar close. The exit itself is done on the 1m bar that closes
+        // with this chart bar (processed after it), and fills at the next 1m open.
+        // Level 0 (the trade's MACD) uses the histogram and slope exits of 07; a higher level its
+        // own histogram exit in 07b. When the current level's exit is due, the next enabled level
+        // passes the hand-over condition and (HandoverSMAStacked) the SMAs are stacked, the trade
+        // is handed over to that level instead.
+        private void CheckMacdExits()
         {
-            if (HistExitPct <= 0 || activeMacd == null || Position.MarketPosition == MarketPosition.Flat
-                || exitPending || entryTime == DateTime.MinValue) return;
-            double h = tradeDir * activeMacd.Hist;
-            if (h > 0)
+            if (activeMacd == null || Position.MarketPosition == MarketPosition.Flat
+                || exitPending || exitDue != null || entryTime == DateTime.MinValue) return;
+            int own = OwnLevel();
+            if (exitLevel < 0) exitLevel = own;
+            string due = exitLevel == own
+                ? MacdExitDue(activeMacd, EnableHistExit ? HistExitPct : 0, EnableSlopeExit, SlopeExitValue, SlopeExitBars,
+                    areaAtr, 1, ref tradeSawSide, "")
+                : MacdExitDue(levelMacd[exitLevel], LevelHistPct(exitLevel), false, 0, 1, areaAtr, 1, ref levelSawSide, LevelName[exitLevel]);
+            if (due == null) return;
+            int next = NextLevel(exitLevel);
+            if (next > 0 && (!HandoverSMAStacked || SMAsStacked()) && HandoverOk(next))
             {
-                tradeSawSide = true;
-                if (h <= activeMacd.HistMax * HistExitPct / 100) histExitDue = true;
+                exitLevel = next;
+                levelSawSide = tradeDir * levelMacd[next].Hist > 0;
+                trailRef = Close[0];
+                string stopText = SetHandoverStop(next, Close[0], false) ? string.Format(", stop {0}", currentStop) : "";
+                if (ShowLabels && ChartControl != null)
+                    Draw.Text(this, "DM_Hold_" + CurrentBar, false, due + ": hold on " + LevelName[next] + stopText, 0,
+                        tradeDir > 0 ? High[0] : Low[0], tradeDir * 15, Brushes.SteelBlue, new SimpleFont("Arial", 9),
+                        System.Windows.TextAlignment.Center, Brushes.Transparent, Brushes.Transparent, 0);
+                return;
             }
-            else if (tradeSawSide) histExitDue = true;
+            exitDue = due;
         }
+
+        // The exit of one MACD that is due, or null. Histogram: at most histPct % of its largest
+        // bar since the zero cross, or crossed zero against the trade after it was on the trade's
+        // side. Slope: (MACD line now - n bars of the level ago) / n, in % of the level's ATR,
+        // below slopeValue (n = slopeBars bars of the level = slopeBars x barsPerLevel chart bars).
+        private string MacdExitDue(MacdArea m, double histPct, bool slopeOn, double slopeValue, int slopeBars,
+            ATR unitAtr, int barsPerLevel, ref bool sawSide, string suffix)
+        {
+            if (histPct > 0)
+            {
+                double h = tradeDir * m.Hist;
+                if (h > 0)
+                {
+                    sawSide = true;
+                    if (h <= m.HistMax * histPct / 100) return "HistExit" + suffix;
+                }
+                else if (sawSide) return "HistExit" + suffix;
+            }
+            if (slopeOn)
+            {
+                int levelBars = Math.Max(1, slopeBars), n = levelBars * barsPerLevel;
+                double unit = unitAtr[0] / 100;     // 1 % of the level's ATR, in points
+                if (CurrentBar >= m.Warmup + n && unit > 0 && !double.IsInfinity(unit)
+                    && tradeDir * (m.Macd.Default[0] - m.Macd.Default[n]) / levelBars / unit < slopeValue)
+                    return "SlopeExit" + suffix;
+            }
+            return null;
+        }
+
+        // The next higher level that is switched on, or -1.
+        private int NextLevel(int level)
+        {
+            for (int l = level + 1; l < levelMacd.Length; l++)
+                if (LevelOn(l)) return l;
+            return -1;
+        }
+
+        // The level passes the hand-over condition (in the trade's direction; "one bar of the
+        // level ago" = LevelBars chart bars ago).
+        private bool HandoverOk(int level)
+        {
+            MacdArea m = levelMacd[level];
+            int n = LevelBars[level];
+            if (CurrentBar < m.Warmup + n) return false;
+            switch (HandoverCondition)
+            {
+                case DornellHandover.HistogramAbovePeak:
+                    return tradeDir * m.Hist > 0 && tradeDir * m.Hist > m.HistMax * HandoverPeakPct / 100;
+                case DornellHandover.MacdLineRising:
+                    return tradeDir * (m.Macd.Default[0] - m.Macd.Default[n]) > 0;
+                default:
+                    return tradeDir * (m.Macd.Diff[0] - m.Macd.Diff[n]) > 0;
+            }
+        }
+
+        // The trade's own level: 1 for an entry on the 20/144/20 MACD (the simulated 1h), else 0.
+        private int OwnLevel() { return activeMacd == areaSlow ? 1 : 0; }
+
+        // The SMAs are stacked in the trade's direction: long 15m SMA > 1h SMA > 4h SMA (completed bars).
+        private bool SMAsStacked()
+        {
+            if (CurrentBars[1] < SMA15mPeriod || CurrentBars[2] < SMA1hPeriod || CurrentBars[3] < SMA4hPeriod) return false;
+            return tradeDir * (tfSma[1][0] - tfSma[2][0]) > 0 && tradeDir * (tfSma[2][0] - tfSma[3][0]) > 0;
+        }
+
+        private bool LevelOn(int l) { return l == 1 ? Htf1hOn : l == 2 && Htf4hOn; }
+        // Hand-over stop of a level: from price, k x the level's ATR against the trade. Returns
+        // whether the stop was moved. forwardOnly (trailing): only in the trade's favour;
+        // otherwise HandoverStopNeverWiden decides whether it may move against the trade.
+        private bool SetHandoverStop(int level, double price, bool forwardOnly)
+        {
+            double k = LevelStopATR(level);
+            if (k <= 0 || stopAtr[level] == null || CurrentBars[level == 1 ? 2 : 3] < 1) return false;
+            double distance = k * stopAtr[level][0];
+            if (!(distance > 0) || double.IsInfinity(distance)) return false;
+            double stop = Instrument.MasterInstrument.RoundToTickSize(price - tradeDir * distance);
+            if (!double.IsNaN(currentStop))
+            {
+                double move = tradeDir * (stop - currentStop);      // > 0 = tighter
+                if (move == 0 || (move < 0 && (forwardOnly || HandoverStopNeverWiden))) return false;
+            }
+            currentStop = stop;
+            SubmitStop(Position.Quantity);
+            return true;
+        }
+
+        // Trailing hand-over stop, at each chart-bar close after a hand-over.
+        private void TrailHandoverStop()
+        {
+            if (!HandoverStopTrailing || exitLevel <= 0 || activeMacd == null || exitLevel == OwnLevel()
+                || Position.MarketPosition == MarketPosition.Flat || exitPending || exitDue != null || double.IsNaN(trailRef)) return;
+            if (tradeDir * (Close[0] - trailRef) <= 0) return;
+            trailRef = Close[0];
+            SetHandoverStop(exitLevel, trailRef, true);
+        }
+
+        private double LevelStopATR(int l) { return l == 1 ? Htf1hStopATR : Htf4hStopATR; }
+        private double LevelHistPct(int l) { return l == 1 ? Htf1hHistExitPct : Htf4hHistExitPct; }
 
         // Exits on each 1m bar close; the market exit fills at the next 1m open.
         private void ManagePosition()
@@ -651,7 +824,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 || entryTime == DateTime.MinValue || string.IsNullOrEmpty(activeSignal)) return;
             int b = MinuteSeries;
             bestPrice = tradeDir > 0 ? Math.Max(bestPrice, Highs[b][0]) : Math.Min(bestPrice, Lows[b][0]);
-            if (histExitDue) ExitNow("HistExit");
+            if (exitDue != null) ExitNow(exitDue);
             else if (TimeExitMinutes > 0 && (Times[b][0] - entryTime).TotalMinutes >= TimeExitMinutes
                 && (TimeExitMinNATR <= 0 || tradeDir * (bestPrice - entryPrice) < TimeTarget()))
                 ExitNow("TimeExit");
@@ -719,7 +892,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private void ResetTrade()
         {
-            exitPending = histExitDue = tradeSawSide = false;
+            exitPending = tradeSawSide = levelSawSide = false;
+            exitDue = null;
+            exitLevel = -1;
+            trailRef = double.NaN;
             if (partialOrders != null) partialOrders[0] = partialOrders[1] = null;   // cancelled before, when flat
             stopOrder = null;
             currentStop = double.NaN;
@@ -784,7 +960,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (order.Name == PartialName(i)) partialOrders[i] = Order.IsTerminalState(orderState) ? null : order;
             if (order.Name == StopName) stopOrder = Order.IsTerminalState(orderState) ? null : order;
             // A market exit that was not filled may be tried again.
-            if ((order.Name == "TimeExit" || order.Name == "HistExit") && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
+            if ((order.Name == "TimeExit" || order.Name.StartsWith("HistExit") || order.Name.StartsWith("SlopeExit")) && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
                 exitPending = false;
         }
 
@@ -1186,7 +1362,6 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 4h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 4h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 4)]
         public int SMA4hMaxBars { get; set; }
 
-
         [NinjaScriptProperty]
         [Range(0, 10000)]
         [Display(Name = "Time exit: after (minutes from entry; 0 = off)", GroupName = "07 - Exits", Order = 0)]
@@ -1199,33 +1374,105 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Histogram exit: at % of its largest bar (0 = off)", Description = "Exit when the histogram of the trade's MACD shrinks to this % of its largest bar since the real zero cross, or crosses zero against the trade. Checked at chart-bar closes.", GroupName = "07 - Exits", Order = 2)]
+        [Display(Name = "Histogram exit: at % of its largest bar (0 = off)", Description = "Exit when the histogram of the trade's MACD shrinks to this % of its largest bar since the real zero cross, or crosses zero against the trade. Checked at chart-bar closes.", GroupName = "07 - Exits", Order = 3)]
         public double HistExitPct { get; set; }
 
         [NinjaScriptProperty]
+        [Display(Name = "Histogram exit: on", Description = "Turns the histogram exit on or off.", GroupName = "07 - Exits", Order = 2)]
+        public bool EnableHistExit { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "MACD slope exit: on", Description = "Exit when the slope of the trade's MACD line (not the histogram), in the trade's direction, falls below the value below. Checked at chart-bar closes; filled at the next 1m open.", GroupName = "07 - Exits", Order = 4)]
+        public bool EnableSlopeExit { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(-1000.0, 1000.0)]
+        [Display(Name = "MACD slope exit: when the slope is below (% of ATR per bar)", Description = "Slope = (MACD line now - MACD line n bars ago) / n, in % of the area ATR, positive in the trade's direction. 0 = exit when the MACD line stops rising (long) or falling (short); a positive value exits earlier, a negative value later.", GroupName = "07 - Exits", Order = 5)]
+        public double SlopeExitValue { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "MACD slope exit: slope over (chart bars)", Description = "1 = compare with the previous bar; more bars smooth the slope.", GroupName = "07 - Exits", Order = 6)]
+        public int SlopeExitBars { get; set; }
+
+        [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Partial sale 1: sell (% of the contracts; 0 = off)", GroupName = "07 - Exits", Order = 3)]
+        [Display(Name = "Partial sale 1: sell (% of the contracts; 0 = off)", GroupName = "07 - Exits", Order = 7)]
         public double Partial1Percent { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.001, 10.0)]
-        [Display(Name = "Partial sale 1: at (NATR in profit, % of the entry price)", Description = "0.17 = 12 points at 7050.", GroupName = "07 - Exits", Order = 4)]
+        [Display(Name = "Partial sale 1: at (NATR in profit, % of the entry price)", Description = "0.17 = 12 points at 7050.", GroupName = "07 - Exits", Order = 8)]
         public double Partial1NATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Partial sale 2: sell (% of the contracts; 0 = off)", GroupName = "07 - Exits", Order = 5)]
+        [Display(Name = "Partial sale 2: sell (% of the contracts; 0 = off)", GroupName = "07 - Exits", Order = 9)]
         public double Partial2Percent { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.001, 10.0)]
-        [Display(Name = "Partial sale 2: at (NATR in profit, % of the entry price)", Description = "0.34 = 24 points at 7050.", GroupName = "07 - Exits", Order = 6)]
+        [Display(Name = "Partial sale 2: at (NATR in profit, % of the entry price)", Description = "0.34 = 24 points at 7050.", GroupName = "07 - Exits", Order = 10)]
         public double Partial2NATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 10.0)]
-        [Display(Name = "Stop loss: at (NATR against, % of the entry price; 0 = off)", Description = "A stop order this % of the entry price against the trade, e.g. 0.3 = 21 points at 7050. Placed when the entry fills; after a partial sale it covers the contracts left.", GroupName = "07 - Exits", Order = 7)]
+        [Display(Name = "Stop loss: at (NATR against, % of the entry price; 0 = off)", Description = "A stop order this % of the entry price against the trade, e.g. 0.3 = 21 points at 7050. Placed when the entry fills; after a partial sale it covers the contracts left.", GroupName = "07 - Exits", Order = 11)]
         public double StopNATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Hand over when the next timeframe's", Description = "HistogramRising: its histogram is higher than one bar of that timeframe ago. HistogramAbovePeak: its histogram is on the trade's side and above the % below of its largest bar since the zero cross. MacdLineRising: its MACD line is higher than one bar of that timeframe ago. All in the trade's direction.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 0)]
+        public DornellHandover HandoverCondition { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Hand over only when the SMAs are stacked", Description = "Long: 15m SMA above 1h SMA above 4h SMA (short: below / below), from completed bars, at the moment of the hand-over. Uses the SMA lengths of 08.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 2)]
+        public bool HandoverSMAStacked { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "HistogramAbovePeak: above (% of its peak)", Description = "Only for HistogramAbovePeak. Keep it above that timeframe's histogram exit %, or the trade may exit on the next bar.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 1)]
+        public double HandoverPeakPct { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "1h: hand over to it", Description = "When the current exit level's exit is due and the 1h histogram (MACD 20/144/20 on the chart bars) passes the hand-over condition (and the SMA stack, if on), keep the trade; from then on only the 1h histogram exit counts.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 3)]
+        public bool Htf1hOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "1h histogram exit: at % of its largest bar (0 = off)", Description = "Like the histogram exit in 07, for the 1h MACD.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 4)]
+        public double Htf1hHistExitPct { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "4h: hand over to it", Description = "When the current exit level's exit is due and the 4h histogram (MACD 80/576/80 on the chart bars) passes the hand-over condition (and the SMA stack, if on), keep the trade; from then on only the 4h histogram exit counts.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 6)]
+        public bool Htf4hOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "4h histogram exit: at % of its largest bar (0 = off)", Description = "Like the histogram exit in 07, for the 4h MACD.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 7)]
+        public double Htf4hHistExitPct { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "1h stop: at the hand-over, k x 1h ATR from the price (0 = keep the stop)", Description = "When the trade is handed over to 1h, the stop moves to the chart-bar close minus (long) / plus (short) this many ATRs of the real 1h series (length: hand-over stop ATR length). It may be wider than the stop before, unless 'never widen' is on.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 5)]
+        public double Htf1hStopATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "4h stop: at the hand-over, k x 4h ATR from the price (0 = keep the stop)", Description = "When the trade is handed over to 4h, the stop moves to the chart-bar close minus (long) / plus (short) this many ATRs of the real 4h series (length: hand-over stop ATR length). It may be wider than the stop before, unless 'never widen' is on.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 8)]
+        public double Htf4hStopATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 200)]
+        [Display(Name = "Hand-over stop: ATR length (bars of that timeframe)", GroupName = "07b - Exits: hand over to higher timeframes", Order = 9)]
+        public int HandoverStopATRPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Hand-over stop: trailing", Description = "After a hand-over, the stop follows the best chart-bar close since the hand-over at the same k x ATR distance; it only moves in the trade's favour.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 10)]
+        public bool HandoverStopTrailing { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Hand-over stop: never widen", Description = "On: a hand-over only moves the stop when the new one is tighter than the current one. Off: the higher timeframe gets its full ATR room, also when that is wider.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 11)]
+        public bool HandoverStopNeverWiden { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
