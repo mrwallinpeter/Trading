@@ -38,12 +38,6 @@ namespace NinjaTrader.NinjaScript.Strategies
     //   cross above zero, down after a cross below. Each cross can start momentum once.
     //   Momentum ends when the histogram is at most EndHist % of its largest bar since the cross
     //   (then not again until the next cross), and always when the histogram crosses zero.
-    //   Restart (RestartMode, off by default; main MACD only, once per cross): after a "smaller
-    //   histogram" end, the momentum starts again without a new cross when the histogram makes a
-    //   new high of at least RestartHistPct % of its largest bar since the cross and is rising
-    //   (HistogramNewHigh), or when a fresh area reaches RestartArea (FreshArea): the growth of the
-    //   histogram above its lowest bar since the end, with the same fade and deduct as the area.
-    //   The restarted momentum ends at EndHist % of its own largest bar; entry name "Restart".
     //   The indicator DornellPPOMACD shows the main MACD's signal with AreaInATR on and its other
     //   end rules off (EndStopATR 0, EndStopNATR 0, EndBelow 0); keep the rules identical.
     //
@@ -69,47 +63,27 @@ namespace NinjaTrader.NinjaScript.Strategies
     //     closing from NoEntryFrom up to (not including) NoEntryTo, New York time, HHMM, so US data
     //     times (e.g. 1000 to 1030) stay right when the US and Europe change clocks on different
     //     dates. Open trades and pullback orders already working are not affected.
-    //   SMA filter (all entries): long only when the 15m SMA is above the 1h SMA and/or the 4h SMA,
-    //     short only when it is below. With SMA15mSlopeBars > 0 the 15m-above-1h condition also
-    //     needs the 15m SMA higher (long) / lower (short) than SMA15mSlopeBars 15m bars ago. The
-    //     "1h SMA rising" alternative compares with SMA1hRisingBars 1h bars ago; the "4h SMA rising"
-    //     alternative (AreaSMA4hRising) with SMA4hRisingBars 4h bars ago. Either one allows the entry.
-    //   SMA duration filter (all entries; 1h and 4h each 0 = off): no long when the 15m SMA has been
-    //     below the 1h (4h) SMA for more than SMA1hMaxBars (SMA4hMaxBars) 15m bars in a row; no
-    //     short when it has been above for that long. A short dip to the wrong side is allowed.
+    //   SMA filter (all entries; AreaSMA1h): long only when the 15m SMA is above the 1h SMA, short
+    //     only when it is below. With AreaSMA1hRising the entry is also allowed when the last
+    //     completed 1h SMA is higher (long) / lower (short) than the 1h bar before.
+    //   VWAP filter (all entries; EntryVwap, off by default): long only when the close of the bar that
+    //     triggers the entry is above the session VWAP, short only below. Session VWAP = sum of
+    //     typical price (H+L+C)/3 x volume / sum of volume over the 1m bars since the session start
+    //     (the instrument's trading hours); shown as the plot "VWAP" when on.
+    //   Max SMA distance (all entries; SMA1hMaxDistATR, 0 = off): no long when the 15m SMA is more
+    //     than SMA1hMaxDistATR x ATR(14) of the chart bars above the 1h SMA (short: below), so
+    //     entries are skipped when the 15m trend is already stretched far from the 1h.
     //   NATR filters 1 and 2: no entry when NATR = ATR / close x 100 (% of price) of the chart
     //     bars, each filter with its own ATR length, is below its minimum or above its maximum
     //     (0 = off). Filter 2 can look back: it checks ATRFilter2Windows windows, the first at the
     //     last closed chart bar and each next one ATRFilter2Interval bars further back (4 windows,
     //     interval 2 = 0, 2, 4 and 6 bars back). Every window must pass.
-    //   Volume start (VolumeStart on) replaces the main MACD's start area: its momentum starts on
-    //     the first chart bar after the zero cross (within the start window) on which the volume
-    //     passes, whatever the area. Volume passes = the median filter OR the absolute filter, both
-    //     on the short volume SMA (average volume of the last VolShortBars chart bars). Median
-    //     filter (VolMedianOn): the SMA is at least VolMinPct % and (VolMaxPct > 0) at most
-    //     VolMaxPct % above the median volume of the entry-hours bars of the previous VolMedianDays
-    //     days (chart dates). Absolute filter (VolAbsMin > 0): the SMA is at least VolAbsMin
-    //     contracts. Without volume there is no momentum and no entry.
-    //   ROC start (RocStart, off by default) for the main MACD: after its histogram crosses zero, on
-    //     each close of a RocMinutes-minute candle up to RocMaxCandles candles after the cross bar,
-    //     for each length k from RocCandlesFrom to RocCandlesTo candles:
-    //     ROC(k) = (close - close k candles ago) / close k candles ago x 100, normalized by
-    //     NATR = ATR(RocNATRPeriod) of the chart bars / close x 100 (last closed chart bar) and
-    //     divided by k (per candle). When ROC(k) / NATR / k in the histogram's direction is at least
-    //     RocMin for any k, the momentum starts
-    //     on that candle and the entry is decided at its close (same filters, pullback and exits;
-    //     entry name "Roc"). "Or area": the area start stays as well, whichever comes first.
-    //     "Instead of area": the area no longer starts the main MACD's momentum.
     //   A filtered entry is skipped for that momentum, not delayed.
     //   Chart labels ("Show rejected entries"): a rejected entry is labelled with the filter that
     //   stopped it. Each stretch between two zero crosses of a MACD whose entry is on (and whose
     //   direction is on) that had no entry and no rejection gets a label at its last bar:
     //   "area 22/30" (the area peaked at 22, below the start area 30) or "in trade".
     // Exits (market exits, filled at the next 1m open; the first one due is taken):
-    //   time exit       (TimeExitMinutes, 0 = off) once TimeExitMinutes have passed since the
-    //                   entry fill, if the best move since entry (1m highs/lows) has not reached
-    //                   TimeExitMinNATR % of the entry price (0 = exit regardless); checked on 1m
-    //                   bar closes. A trade that reached it is not time-exited;
     //   histogram exit  (EnableHistExit, HistExitPct; 0 = off) at a chart-bar close, when the histogram of the
     //                   trade's MACD, on the trade's side of zero, is at most HistExitPct % of its
     //                   largest bar since the real zero cross, or has crossed zero against the
@@ -163,17 +137,10 @@ namespace NinjaTrader.NinjaScript.Strategies
         MacdLineRising          // its MACD line is higher (in the trade's direction) than one bar of it ago
     }
 
-    // ROC start of the main MACD's momentum.
-    public enum DornellRocStart { Off, OrArea, InsteadOfArea }
-
-    // Restart of the main MACD's momentum after a "smaller histogram" end, without a new cross.
-    public enum DornellRestart { Off, HistogramNewHigh, FreshArea }
-
     public class DornellMomentumStrategy : Strategy
     {
         private const int MinuteSeries = 4;         // BarsArray[4]: orders and the time exit
         private const int ResearchATRPeriod = 14;   // ATR of the research export (atr_entry etc.)
-        private const int RocSeries = 5;            // BarsArray[5]: ROC candles (only when the ROC start is on)
 
         private ATR areaAtr;                // ATR the area is measured in
         private ATR natr1Atr, natr2Atr;     // ATRs of the two NATR filters, each with its own length
@@ -187,7 +154,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         // The trade (reset when the position goes flat).
         private int tradeNumber;
         private string activeSignal;        // unique entry name per trade
-        private string activeEntry;         // entry type: Area or Roc
+        private string activeEntry;         // entry type: Area
         private MacdArea activeMacd;        // the MACD of the trade's entry
         private int tradeDir;               // +1 long, -1 short
         private bool entryPending, exitPending;
@@ -230,23 +197,14 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double ctx15v1h, ctx15v4h, ctxClose1h, ctxClose4h, ctxSlope1h, ctxSlope4h, ctxRange1d;
         // Volume at entry: the entry bar's volume, the short volume SMA, and that SMA / the median.
         private double ctxVolume, ctxVolShort, ctxVolRatio;
-        // Volume start: today's entry-hours bar volumes, those of the previous days, and the median
-        // of the previous VolMedianDays days (fixed for the day).
+        // Volume context of the export: today's entry-hours bar volumes, those of the previous days,
+        // and the median of the previous ExportVolDays days (fixed for the day).
         private Queue<List<double>> volDays;
         private List<double> volToday;
         private DateTime volDate;
         private double volMedian;
-        // ROC start: ATR for its NATR, the close time of the main MACD's last cross bar, ROC candles
-        // closed since then, and the id of the momentum the ROC started (-1 = none).
-        private ATR rocAtr;
-        private DateTime rocCrossTime;
-        private int rocCandleCount, rocStartedId;
-        // Restart (main MACD): restarts since the cross, whether the current momentum is a restart
-        // (its own peak), the lowest histogram since the end, the fresh area, its bar count, the
-        // previous bar's histogram and the id of the restarted momentum.
-        private int restartCount, restartAge, restartId = -1;
-        private bool restartWave;
-        private double restartPeak, restartTrough, restartArea, restartPrevHist;
+        // Session VWAP from the 1m bars: sums since the session start, and the value (NaN = none yet).
+        private double vwapPV, vwapVol, vwap = double.NaN;
         // Add at the 1h hand-over: its entry name, orders, contracts filled / closed of the add and
         // of the first entry, and the add's stop price (never looser than the trade's stop).
         private string addSignal;
@@ -256,7 +214,9 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double addStop = double.NaN;
         // Written to Parameters.csv so the dashboard shows when trading logic changed between
         // runs. Change it whenever entries, exits or the momentum signal change.
-        private const string CodeVersion = "2026-12-26 v2 handover, no-entry window, volume start, SMA slope over n bars, ROC start, restart, add at 1h hand-over";
+        private const string CodeVersion = "2026-12-28 v2 cleanup (removed restart, volume start, ROC start, 4h SMA options, 15m SMA slope, 1h slope limit, SMA duration, time exit), add at 1h hand-over, max 15m-1h SMA distance, VWAP filter";
+        private const int ExportVolBars = 3;        // export: short volume SMA length (chart bars)
+        private const int ExportVolDays = 20;       // export: days in the volume median
         private static readonly TimeZoneInfo NewYorkZone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
 
         protected override void OnStateChange()
@@ -282,21 +242,15 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                 Contracts = 1;
                 EnableLongs = EnableShorts = true;
-                EnableAreaEntries = true;
                 EntryPullbackATR = 0; EntryPullbackBars = 2;
 
                 ATRFilterPeriod = 10; MinNATR = MaxNATR = 0;
                 ATRFilter2Period = 4; MinNATR2 = MaxNATR2 = 0;
                 ATRFilter2Windows = 1; ATRFilter2Interval = 1;
-                AreaSMA1h = AreaSMA4h = AreaSMA1hRising = AreaSMA4hRising = false;
-                SMA1hMaxBars = SMA4hMaxBars = 0;
-                SMA15mSlopeBars = 0; SMA1hRisingBars = SMA4hRisingBars = 1;
+                AreaSMA1h = AreaSMA1hRising = false;
+                SMA1hMaxDistATR = 0;
+                EntryVwap = false;
                 AreaEntryMinArea = 0; EntryFrom = EntryTo = 0; NoEntryFrom = NoEntryTo = 0;
-                VolumeStart = false; VolShortBars = 3; VolMedianOn = true; VolMedianDays = 20; VolMinPct = 20; VolMaxPct = 0; VolAbsMin = 0;
-                RestartMode = DornellRestart.Off; RestartHistPct = 100; RestartArea = 40;
-                RocStart = DornellRocStart.Off; RocMinutes = 3; RocCandlesFrom = 3; RocCandlesTo = 3; RocNATRPeriod = 14; RocMin = 0.67; RocMaxCandles = 50;
-                TimeExitMinutes = 90;
-                TimeExitMinNATR = 0.1;
                 EnableHistExit = true;
                 HistExitPct = 0;
                 EnableSlopeExit = false;
@@ -341,17 +295,16 @@ namespace NinjaTrader.NinjaScript.Strategies
                 AddPlot(new Stroke(Brushes.Orange, 2), PlotStyle.Line, "SMA 15m");
                 AddPlot(new Stroke(Brushes.DarkViolet, 2), PlotStyle.Line, "SMA 1h");
                 AddPlot(new Stroke(Brushes.Black, 2), PlotStyle.Line, "SMA 4h");
+                AddPlot(new Stroke(Brushes.Teal, 2), PlotStyle.Line, "VWAP");
             }
             else if (State == State.Configure)
             {
                 AddDataSeries(BarsPeriodType.Minute, 15);   // BarsArray[1]
                 AddDataSeries(BarsPeriodType.Minute, 60);   // BarsArray[2]
                 AddDataSeries(BarsPeriodType.Minute, 240);  // BarsArray[3]
-                AddDataSeries(BarsPeriodType.Minute, 1);    // BarsArray[4]: orders and the time exit
+                AddDataSeries(BarsPeriodType.Minute, 1);    // BarsArray[4]: orders
                 // The add at the 1h hand-over is a second entry of the same trade.
                 if (AddOnHandover && AddContracts > 0 && EntriesPerDirection < 2) EntriesPerDirection = 2;
-                if (RocStart != DornellRocStart.Off)
-                    AddDataSeries(BarsPeriodType.Minute, RocMinutes);   // BarsArray[5]: ROC candles
             }
             else if (State == State.DataLoaded)
             {
@@ -365,12 +318,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 // Indicators keep only their last 256 values.
                 if ((ATRFilter2Windows - 1) * ATRFilter2Interval > 250)
                 { Print(Name + ": NATR filter 2 must not look back more than 250 bars. Strategy inactive."); valid = false; }
-                if (VolumeStart && !VolMedianOn && VolAbsMin <= 0)
-                { Print(Name + ": volume start is on but the median and absolute filters are both off. Strategy inactive."); valid = false; }
-                if (VolMaxPct > 0 && VolMaxPct < VolMinPct)
-                { Print(Name + ": volume start: the maximum % must not be lower than the minimum %. Strategy inactive."); valid = false; }
-                if (RocStart != DornellRocStart.Off && RocCandlesTo < RocCandlesFrom)
-                { Print(Name + ": ROC start: 'over candles to' must not be lower than 'from'. Strategy inactive."); valid = false; }
                 if (SlopeExitBars > 250)
                 { Print(Name + ": the MACD slope exit must not look back more than 250 chart bars. Strategy inactive."); valid = false; }
 
@@ -381,14 +328,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 volToday = new List<double>();
                 volDate = DateTime.MinValue;
                 volMedian = double.NaN;
-                rocAtr = ATR(RocNATRPeriod);
-                rocCrossTime = DateTime.MinValue;
-                rocCandleCount = 0;
-                rocStartedId = -1;
-                restartCount = restartAge = 0;
-                restartId = -1;
-                restartWave = false;
-                restartPeak = restartTrough = restartArea = restartPrevHist = 0;
                 atr = ATR(ResearchATRPeriod);
                 atrAverage = SMA(atr, 100);
                 tfSma = new SMA[] { SMA(BarsArray[0], SMAChartPeriod), SMA(BarsArray[1], SMA15mPeriod),
@@ -432,11 +371,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         protected override void OnBarUpdate()
         {
             if (!valid) return;
-            if (BarsInProgress == MinuteSeries) { ExportPathRow(); ManagePosition(); return; }
+            if (BarsInProgress == MinuteSeries) { UpdateVwap(); ExportPathRow(); ManagePosition(); return; }
             if (BarsInProgress == 1) { CountSMASides(); return; }
-            if (BarsInProgress == RocSeries) { CheckRocStart(); return; }
             if (BarsInProgress != 0) return;
             PlotTimeframeSMAs();
+            if (EntryVwap && !double.IsNaN(vwap)) Values[4][0] = vwap;
             UpdateVolume();
             UpdateArea(areaMain);
             UpdateArea(areaH1);
@@ -445,7 +384,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             CheckMacdExits();
             TrailHandoverStop();
             CheckPullbackEntry();
-            ProcessAreaEntry(areaMain, EnableAreaEntries);
+            ProcessAreaEntry(areaMain);
 
             if (areaMain.State != 0 && ShowShading && ShadingOpacity > 0)
                 BackBrush = areaMain.State > 0 ? upShade : downShade;
@@ -517,7 +456,6 @@ namespace NinjaTrader.NinjaScript.Strategies
             m.Update(hist, AreaDeduct);
             if (m.CrossAge == 0)    // a new stretch starts: label the one that just ended
             {
-                if (m == areaMain) { rocCrossTime = Times[0][0]; rocCandleCount = 0; restartCount = 0; restartWave = false; }
                 if (m.StretchDir != 0) LabelStretch(m);
                 m.StretchDir = hist > 0 ? 1 : -1;
                 m.StretchDone = false;
@@ -536,9 +474,8 @@ namespace NinjaTrader.NinjaScript.Strategies
         // At the end of a stretch without an entry or a rejection label: why there was no entry.
         private void LabelStretch(MacdArea m)
         {
-            bool enabled = m == areaMain && EnableAreaEntries;
-            if (m.StretchDone || !enabled || !DirectionOn(m.StretchDir)) return;
-            DrawRejected(m.Entry, m.StretchDir, m.StretchSkip ?? (m == areaMain && VolumeStart ? "no volume start" : string.Format("area {0:0}/{1:0}", m.StretchArea, m.Start))
+            if (m.StretchDone || m != areaMain || !DirectionOn(m.StretchDir)) return;
+            DrawRejected(m.Entry, m.StretchDir, m.StretchSkip ?? string.Format("area {0:0}/{1:0}", m.StretchArea, m.Start)
                 + (m.StretchSkip == null && AreaStartMaxBars > 0 ? " in " + AreaStartMaxBars + " bars" : ""), 1);
         }
 
@@ -547,116 +484,33 @@ namespace NinjaTrader.NinjaScript.Strategies
         // once the area since the cross reaches the MACD's start area.
         private void UpdateMomentum(MacdArea m)
         {
-            bool main = m == areaMain;
-            double h = Math.Abs(m.Hist);
-            // A restarted momentum ends at EndHist % of its own peak.
-            if (main && restartWave) restartPeak = Math.Max(restartPeak, h);
-            double peak = main && restartWave ? restartPeak : m.HistMax;
             if (m.State != 0 && m.State * m.Hist < 0) EndMomentum(m, "MACD cross");
-            if (m.State != 0 && h <= peak * EndHist / 100)
+            if (m.State != 0 && Math.Abs(m.Hist) <= m.HistMax * EndHist / 100)
             {
                 EndMomentum(m, "smaller histogram");
                 m.Over = true;
-                if (main) { restartTrough = h; restartArea = 0; restartAge = 0; }
             }
-            if (m.State == 0 && !m.Over && InStartWindow(m.CrossAge + 1)
-                && (main && VolumeStart ? VolumeOk()
-                    : m.Area >= m.Start && !(main && RocStart == DornellRocStart.InsteadOfArea)))
+            if (m.State == 0 && !m.Over && InStartWindow(m.CrossAge + 1) && m.Area >= m.Start)
             {
                 m.State = m.Hist > 0 ? 1 : -1;
                 m.Id++;
                 m.Bar = CurrentBar;
             }
-            else if (main && m.State == 0 && m.Over && RestartMode != DornellRestart.Off && restartCount < 1 && m.Hist != 0)
-            {
-                // Fresh area: growth above the lowest histogram since the end (a new low starts it again).
-                if (h < restartTrough) { restartTrough = h; restartArea = 0; restartAge = 0; }
-                else
-                {
-                    restartAge++;
-                    double add = (h - restartTrough) * (AreaHalfLife > 0 ? Math.Pow(0.5, restartAge / AreaHalfLife) : 1);
-                    restartArea += AreaDeduct && h < Math.Abs(restartPrevHist) ? -add : add;
-                }
-                bool go = RestartMode == DornellRestart.HistogramNewHigh
-                    ? h >= m.HistMax * RestartHistPct / 100 && h > Math.Abs(restartPrevHist)
-                    : restartArea >= RestartArea;
-                if (go)
-                {
-                    m.State = m.Hist > 0 ? 1 : -1;
-                    m.Id++;
-                    m.Bar = CurrentBar;
-                    m.Over = false;
-                    restartCount++;
-                    restartWave = true;
-                    restartPeak = h;
-                    restartId = m.Id;
-                }
-            }
-            if (main) restartPrevHist = m.Hist;
         }
 
-        // ---- ROC start ------------------------------------------------------------------
+        // ---- Volume (research export) ----------------------------------------------------
 
-        // On each ROC candle close after the main MACD's cross bar, up to RocMaxCandles candles:
-        // ROC / NATR per candle in the histogram's direction >= RocMin, over any length from
-        // RocCandlesFrom to RocCandlesTo candles, starts the momentum, and the entry is
-        // decided at once. Until it is entered (or rejected), later candles of that momentum try
-        // again while the strategy is busy, as the chart bars do.
-        private void CheckRocStart()
-        {
-            MacdArea m = areaMain;
-            if (rocCrossTime == DateTime.MinValue || Times[RocSeries][0] <= rocCrossTime) return;
-            rocCandleCount++;
-            if (m.State == 0 && !m.Over && m.Hist != 0 && rocCandleCount <= RocMaxCandles && InStartWindow(m.CrossAge + 1)
-                && CurrentBars[RocSeries] >= RocCandlesFrom && CurrentBars[0] >= RocNATRPeriod && RocPasses(m.Hist > 0 ? 1 : -1))
-            {
-                m.State = m.Hist > 0 ? 1 : -1;
-                m.Id++;
-                m.Bar = CurrentBars[0];
-                rocStartedId = m.Id;
-            }
-            if (m.State != 0 && m.Id == rocStartedId) ProcessAreaEntry(m, EnableAreaEntries);
-        }
-
-        // Any length k from RocCandlesFrom to RocCandlesTo (as far as there are candles):
-        // ROC(k) / NATR / k in the direction >= RocMin.
-        private bool RocPasses(int direction)
-        {
-            double c = Closes[RocSeries][0];
-            double natr = Closes[0][0] > 0 ? rocAtr[0] / Closes[0][0] * 100 : 0;
-            if (!(natr > 0)) return false;
-            int last = Math.Min(RocCandlesTo, CurrentBars[RocSeries]);
-            for (int k = RocCandlesFrom; k <= last; k++)
-            {
-                double before = Closes[RocSeries][k];
-                if (before > 0 && direction * (c - before) / before * 100 / natr / k >= RocMin) return true;
-            }
-            return false;
-        }
-
-        // ---- Volume start ---------------------------------------------------------------
-
-        // Volume passes: the median filter OR the absolute filter (each can be off).
-        private bool VolumeOk()
-        {
-            double v = ShortVolume();
-            bool median = VolMedianOn && volMedian > 0 && v >= volMedian * (1 + VolMinPct / 100)
-                && (VolMaxPct <= 0 || v <= volMedian * (1 + VolMaxPct / 100));
-            bool absolute = VolAbsMin > 0 && v >= VolAbsMin;
-            return median || absolute;
-        }
-
-        // The short volume SMA: the average volume of the last VolShortBars chart bars.
+        // The short volume SMA: the average volume of the last ExportVolBars chart bars.
         private double ShortVolume()
         {
-            int n = Math.Min(VolShortBars, CurrentBars[0] + 1);
+            int n = Math.Min(ExportVolBars, CurrentBars[0] + 1);
             double sum = 0;
             for (int i = 0; i < n; i++) sum += Volumes[0][i];
             return sum / n;
         }
 
         // Each chart bar: on a new chart date the finished day joins the history and the median of
-        // the entry-hours bar volumes of the last VolMedianDays days is fixed for the new day; then
+        // the entry-hours bar volumes of the last ExportVolDays days is fixed for the new day; then
         // a bar inside the entry hours adds its volume to today's list.
         private void UpdateVolume()
         {
@@ -666,11 +520,11 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (volToday.Count > 0)
                 {
                     volDays.Enqueue(volToday);
-                    while (volDays.Count > VolMedianDays) volDays.Dequeue();
+                    while (volDays.Count > ExportVolDays) volDays.Dequeue();
                     volToday = new List<double>();
                 }
                 volDate = d;
-                volMedian = volDays.Count >= VolMedianDays ? MedianOf(volDays) : double.NaN;
+                volMedian = volDays.Count >= ExportVolDays ? MedianOf(volDays) : double.NaN;
             }
             if (InEntryHours(Times[0][0])) volToday.Add(Volume[0]);
         }
@@ -716,9 +570,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         // Area entry of one MACD: once per momentum, on the first chart-bar close from its start
         // on which the strategy is flat.
-        private void ProcessAreaEntry(MacdArea m, bool enabled)
+        private void ProcessAreaEntry(MacdArea m)
         {
-            if (!enabled || m.State == 0) return;
+            if (m.State == 0) return;
             bool ownStretch = m.State == m.StretchDir;
             if (m.Id == m.EnteredId) { if (ownStretch) m.StretchDone = true; return; }
             if (!DirectionOn(m.State)) return;
@@ -733,14 +587,14 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ?? (AreaEntryMinArea > 0 && m.Area < AreaEntryMinArea ? string.Format("area {0:0}<{1:0}", m.Area, AreaEntryMinArea) : null)
                 ?? SMARejection(m.State) ?? NATRRejection();
             if (reason != null) { DrawRejected(m.Entry, m.State, reason, 0); return; }
-            SubmitEntry(m.State, m, m == areaMain && m.Id == rocStartedId ? "Roc" : m == areaMain && m.Id == restartId ? "Restart" : m.Entry);
+            SubmitEntry(m.State, m, m.Entry);
         }
 
         // Entry hours: the chart bar's close time (chart time zone) must be in [EntryFrom, EntryTo),
         // which may span midnight. Returns why an entry is rejected, or null.
         private string TimeRejection()
         {
-            DateTime t = Times[BarsInProgress][0];     // the chart bar, or the ROC candle of a ROC start
+            DateTime t = Times[0][0];
             if (NoEntryFrom != NoEntryTo)
             {
                 DateTime ny = TimeZoneInfo.ConvertTime(DateTime.SpecifyKind(t, DateTimeKind.Unspecified),
@@ -763,42 +617,54 @@ namespace NinjaTrader.NinjaScript.Strategies
         // Longs and shorts can each be switched off; those entries are skipped without a label.
         private bool DirectionOn(int direction) { return direction > 0 ? EnableLongs : EnableShorts; }
 
-        // SMA filter: the 15m SMA must be above (long) / below (short) the 1h and/or 4h SMA.
-        // Returns why an entry is rejected, or null when it passes. Values are from completed
-        // bars already processed: a higher-timeframe bar closing at the same time as the bar
-        // of the entry decision comes after it, so there the previous bar's value is used.
+        // SMA filter: the 15m SMA must be above (long) / below (short) the 1h SMA, or (AreaSMA1hRising)
+        // the 1h SMA rising (long) / falling (short). Returns why an entry is rejected, or null.
+        // Values are from completed bars: the 15m/1h bars closing with the chart bar are included.
         private string SMARejection(int direction)
         {
             string r = SMACheck(direction, AreaSMA1h, false);
-            if (r == null && AreaSMA1h && SMA15mSlopeBars > 0 && !SMA15mRising(direction)) r = "15m SMA slope";
-            if ((r == "1h SMA" || r == "15m SMA slope")
-                && ((AreaSMA1hRising && SMA1hRising(direction)) || (AreaSMA4hRising && SMA4hRising(direction)))) r = null;
-            return r ?? SMACheck(direction, false, AreaSMA4h) ?? SMADurationCheck(direction);
+            if (r == "1h SMA" && AreaSMA1hRising && SMA1hRising(direction)) r = null;
+            return r ?? SMADistanceCheck(direction) ?? VwapCheck(direction);
         }
 
-        // The last completed 4h SMA is higher (long) / lower (short) than SMA4hRisingBars 4h bars before.
-        private bool SMA4hRising(int direction)
+        // Session VWAP of the 1m bars, reset on the first 1m bar of each session.
+        private void UpdateVwap()
         {
-            return CurrentBars[3] >= SMA4hPeriod - 1 + SMA4hRisingBars
-                && direction * (tfSma[3][0] - tfSma[3][SMA4hRisingBars]) > 0;
+            int b = MinuteSeries;
+            if (BarsArray[b].IsFirstBarOfSession) { vwapPV = 0; vwapVol = 0; }
+            double v = Volumes[b][0];
+            vwapPV += (Highs[b][0] + Lows[b][0] + Closes[b][0]) / 3 * v;
+            vwapVol += v;
+            vwap = vwapVol > 0 ? vwapPV / vwapVol : double.NaN;
         }
 
-        // The last completed 1h SMA is higher (long) / lower (short) than SMA1hRisingBars 1h bars before.
+        // VWAP filter: the trigger bar's close must be above (long) / below (short) the session VWAP.
+        private string VwapCheck(int direction)
+        {
+            if (!EntryVwap) return null;
+            if (double.IsNaN(vwap)) return "no VWAP yet";
+            return direction * (Closes[0][0] - vwap) > 0 ? null : (direction > 0 ? "below VWAP" : "above VWAP");
+        }
+
+        // Max SMA distance: (15m SMA - 1h SMA) / ATR(14) of the chart bars, in the trade's
+        // direction, must not be above SMA1hMaxDistATR (0 = off).
+        private string SMADistanceCheck(int direction)
+        {
+            if (SMA1hMaxDistATR <= 0) return null;
+            if (CurrentBars[1] < SMA15mPeriod - 1 || CurrentBars[2] < SMA1hPeriod - 1 || CurrentBars[0] < ResearchATRPeriod || !(atr[0] > 0))
+                return "SMA needs more bars";
+            double dist = direction * (tfSma[1][0] - tfSma[2][0]) / atr[0];
+            return dist > SMA1hMaxDistATR ? string.Format("15m-1h SMA {0:0.0}>{1:0.0} ATR", dist, SMA1hMaxDistATR) : null;
+        }
+
+        // The last completed 1h SMA is higher (long) / lower (short) than the 1h bar before.
         private bool SMA1hRising(int direction)
         {
-            return CurrentBars[2] >= SMA1hPeriod - 1 + SMA1hRisingBars
-                && direction * (tfSma[2][0] - tfSma[2][SMA1hRisingBars]) > 0;
+            return CurrentBars[2] >= SMA1hPeriod && direction * (tfSma[2][0] - tfSma[2][1]) > 0;
         }
 
-        // The last completed 15m SMA is higher (long) / lower (short) than SMA15mSlopeBars 15m bars before.
-        private bool SMA15mRising(int direction)
-        {
-            return CurrentBars[1] >= SMA15mPeriod - 1 + SMA15mSlopeBars
-                && direction * (tfSma[1][0] - tfSma[1][SMA15mSlopeBars]) > 0;
-        }
-
-        // At each 15m bar close: how many 15m bars in a row the 15m SMA has been below / above the
-        // 1h and 4h SMA. A higher-timeframe bar closing at the same time is processed after this,
+        // At each 15m bar close (research export): how many 15m bars in a row the 15m SMA has been
+        // below / above the 1h and 4h SMA. A higher-timeframe bar closing at the same time is processed after this,
         // so its previous value is used (as in the SMA filter).
         private void CountSMASides()
         {
@@ -816,17 +682,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 below4h = s15 < s ? below4h + 1 : 0;
                 above4h = s15 > s ? above4h + 1 : 0;
             }
-        }
-
-        // SMA duration filter: the 15m SMA must not have been on the wrong side of the 1h / 4h SMA
-        // for more than SMA1hMaxBars / SMA4hMaxBars 15m bars in a row (0 = off).
-        private string SMADurationCheck(int direction)
-        {
-            int against1h = direction > 0 ? below1h : above1h, against4h = direction > 0 ? below4h : above4h;
-            string side = direction > 0 ? "<" : ">";
-            if (SMA1hMaxBars > 0 && against1h > SMA1hMaxBars) return string.Format("15m{0}1h SMA {1} bars", side, against1h);
-            if (SMA4hMaxBars > 0 && against4h > SMA4hMaxBars) return string.Format("15m{0}4h SMA {1} bars", side, against4h);
-            return null;
         }
 
         private string SMACheck(int direction, bool use1h, bool use4h)
@@ -1024,7 +879,6 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
         }
 
-
         // The SMAs are stacked in the trade's direction: long 15m SMA > 1h SMA > 4h SMA (completed bars).
         private bool SMAsStacked()
         {
@@ -1109,15 +963,6 @@ namespace NinjaTrader.NinjaScript.Strategies
             int b = MinuteSeries;
             bestPrice = tradeDir > 0 ? Math.Max(bestPrice, Highs[b][0]) : Math.Min(bestPrice, Lows[b][0]);
             if (exitDue != null) ExitNow(exitDue);
-            else if (TimeExitMinutes > 0 && (Times[b][0] - entryTime).TotalMinutes >= TimeExitMinutes
-                && (TimeExitMinNATR <= 0 || tradeDir * (bestPrice - entryPrice) < TimeTarget()))
-                ExitNow("TimeExit");
-        }
-
-        // The move the time exit asks for, in points: TimeExitMinNATR % of the entry price.
-        private double TimeTarget()
-        {
-            return entryPrice * TimeExitMinNATR / 100;
         }
 
         // A percentage of the trade's contracts, rounded to whole contracts (a half rounds down).
@@ -1276,7 +1121,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (order.Name == AddStopName) addStopOrder = Order.IsTerminalState(orderState) ? null : order;
             if (addSignal != null && order.Name == addSignal && Order.IsTerminalState(orderState)) addOrder = null;
             // A market exit that was not filled may be tried again.
-            if ((order.Name == "TimeExit" || order.Name.StartsWith("HistExit") || order.Name.StartsWith("SlopeExit")) && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
+            if ((order.Name.StartsWith("HistExit") || order.Name.StartsWith("SlopeExit")) && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
                 exitPending = false;
         }
 
@@ -1486,8 +1331,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 + NATRFilterInfo(2, natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval);
             if (Position.MarketPosition != MarketPosition.Flat)
                 text += string.Format("\nPosition ({0}): {1} {2} @ {3:0.00}, best {4:+0.00;-0.00;0.00} pts", activeEntry,
-                    Position.MarketPosition, Position.Quantity, entryPrice, tradeDir * (bestPrice - entryPrice))
-                    + (TimeExitMinutes > 0 ? string.Format(", time exit {0:HH:mm} unless +{1:0.00} pts", entryTime.AddMinutes(TimeExitMinutes), TimeTarget()) : "");
+                    Position.MarketPosition, Position.Quantity, entryPrice, tradeDir * (bestPrice - entryPrice));
             Draw.TextFixed(this, "DM_Info", text, TextPosition.BottomLeft, Brushes.Black,
                 new SimpleFont("Arial", 11), Brushes.Gray, Brushes.White, 85);
         }
@@ -1551,20 +1395,6 @@ namespace NinjaTrader.NinjaScript.Strategies
         public double EndHist { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Restart after 'smaller histogram' (main MACD)", Description = "Off; HistogramNewHigh: the momentum starts again (once per cross, no new cross needed) when the histogram is rising and at least the % below of its largest bar since the cross; FreshArea: when the growth of the histogram above its lowest bar since the end reaches the area below (same fade and deduct as the area). Entry name 'Restart'.", GroupName = "03 - Momentum end", Order = 1)]
-        public DornellRestart RestartMode { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 1000)]
-        [Display(Name = "Restart, histogram new high: at least % of its largest bar since the cross", Description = "100 = a new high of the histogram since the cross.", GroupName = "03 - Momentum end", Order = 2)]
-        public double RestartHistPct { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 10000)]
-        [Display(Name = "Restart, fresh area: at least (% of ATR)", Description = "The area counted from the lowest histogram bar since the end, e.g. 40 as the normal start.", GroupName = "03 - Momentum end", Order = 3)]
-        public double RestartArea { get; set; }
-
-        [NinjaScriptProperty]
         [Range(1, 1000)]
         [Display(Name = "Contracts", GroupName = "04 - Entries", Order = 0)]
         public int Contracts { get; set; }
@@ -1576,10 +1406,6 @@ namespace NinjaTrader.NinjaScript.Strategies
         [NinjaScriptProperty]
         [Display(Name = "Take short trades", GroupName = "04 - Entries", Order = 2)]
         public bool EnableShorts { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Area entry: main MACD", GroupName = "04 - Entries", Order = 3)]
-        public bool EnableAreaEntries { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 10.0)]
@@ -1657,122 +1483,21 @@ namespace NinjaTrader.NinjaScript.Strategies
         public int ATRFilter2Interval { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Volume start: on (replaces the main MACD area)", Description = "On: the main MACD's momentum starts on the first chart bar after the zero cross on which the volume passes (median filter OR absolute filter), whatever the area; without volume no momentum and no entry. Off: the area start in 02 as before.", GroupName = "05b - Volume start", Order = 0)]
-        public bool VolumeStart { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 96)]
-        [Display(Name = "Short volume SMA: length (chart bars)", Description = "Both filters use the average volume of this many chart bars up to the bar being checked.", GroupName = "05b - Volume start", Order = 1)]
-        public int VolShortBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Median filter: on", Description = "Passes when the short volume SMA is between the minimum % and the maximum % above the median volume of the entry-hours bars of the previous days.", GroupName = "05b - Volume start", Order = 2)]
-        public bool VolMedianOn { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 250)]
-        [Display(Name = "Median filter: number of days for the median", Description = "The median of the volumes of all chart bars inside the entry hours (04) of this many previous days with such bars. No volume start until there is that much history.", GroupName = "05b - Volume start", Order = 3)]
-        public int VolMedianDays { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(-100, 10000)]
-        [Display(Name = "Median filter: short SMA at least % above the median", Description = "20 = at least 20 % above the median; 0 = at least the median; -20 = at least 80 % of it.", GroupName = "05b - Volume start", Order = 4)]
-        public double VolMinPct { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0, 10000)]
-        [Display(Name = "Median filter: short SMA at most % above the median (0 = off)", Description = "E.g. 50: not more than 50 % above the median, to skip volume spikes. Must not be below the minimum %.", GroupName = "05b - Volume start", Order = 5)]
-        public double VolMaxPct { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0, double.MaxValue)]
-        [Display(Name = "Absolute filter: short SMA at least (contracts; 0 = off)", Description = "Passes on its own (OR with the median filter) when the short volume SMA is at least this many contracts.", GroupName = "05b - Volume start", Order = 6)]
-        public double VolAbsMin { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "ROC start", Description = "Off; OrArea: the main MACD's momentum also starts when the ROC passes (whichever comes first); InsteadOfArea: only the ROC starts it (the area start is off).", GroupName = "05c - ROC start", Order = 0)]
-        public DornellRocStart RocStart { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 60)]
-        [Display(Name = "ROC candles: length (minutes)", Description = "The candles the ROC is measured on and checked at, e.g. 3.", GroupName = "05c - ROC start", Order = 1)]
-        public int RocMinutes { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 200)]
-        [Display(Name = "ROC: over candles from", Description = "Each length k from 'from' to 'to' is checked: ROC(k) = (close - close k candles ago) / close k candles ago x 100. Any one passing is enough.", GroupName = "05c - ROC start", Order = 2)]
-        public int RocCandlesFrom { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 200)]
-        [Display(Name = "ROC: over candles to", Description = "E.g. from 5 to 10: ROC over 5, 6, 7, 8, 9 and 10 candles. Same as 'from' = one length only.", GroupName = "05c - ROC start", Order = 3)]
-        public int RocCandlesTo { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 500)]
-        [Display(Name = "ROC: NATR length (chart bars)", Description = "The ROC is divided by NATR = ATR of this many chart bars / close x 100, from the last closed chart bar.", GroupName = "05c - ROC start", Order = 4)]
-        public int RocNATRPeriod { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0, double.MaxValue)]
-        [Display(Name = "ROC / NATR per candle: at least (x)", Description = "ROC(k) / NATR / k, in the histogram's direction: the average move per candle in ATRs of the chart bars. 0.67 over 3 candles = 2 ATR in all (about 20 points at an ATR of 10).", GroupName = "05c - ROC start", Order = 5)]
-        public double RocMin { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 10000)]
-        [Display(Name = "ROC: at most y candles after the MACD cross", Description = "Counted from the close of the chart bar on which the histogram crossed zero. 50 three-minute candles = 10 bars of 15m.", GroupName = "05c - ROC start", Order = 6)]
-        public int RocMaxCandles { get; set; }
-
-        [NinjaScriptProperty]
         [Display(Name = "Entries: 15m SMA above (long) / below (short) the 1h SMA", GroupName = "06 - SMA filter", Order = 0)]
         public bool AreaSMA1h { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "...or the 1h SMA rising (long) / falling (short)", Description = "With the 1h SMA filter on: also allow the entry when the last completed 1h SMA is higher (long) / lower (short) than the number of 1h bars before set below.", GroupName = "06 - SMA filter", Order = 2)]
+        [Display(Name = "...or the 1h SMA rising (long) / falling (short)", Description = "With the 1h SMA filter on: also allow the entry when the last completed 1h SMA is higher (long) / lower (short) than the 1h bar before.", GroupName = "06 - SMA filter", Order = 1)]
         public bool AreaSMA1hRising { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0, 250)]
-        [Display(Name = "...with the 15m SMA rising (long) / falling (short) over (15m bars; 0 = off)", Description = "With the 1h SMA filter on: the 15m-above-1h condition also needs the last completed 15m SMA higher (long) / lower (short) than this many 15m bars before. The '1h SMA rising' alternative can still allow the entry.", GroupName = "06 - SMA filter", Order = 1)]
-        public int SMA15mSlopeBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 250)]
-        [Display(Name = "...1h SMA rising (long) / falling (short) over (1h bars)", Description = "For the '1h SMA rising' alternative: compare the last completed 1h SMA with this many 1h bars before. 1 = the previous 1h bar (as before).", GroupName = "06 - SMA filter", Order = 3)]
-        public int SMA1hRisingBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "...or the 4h SMA rising (long) / falling (short)", Description = "With the 1h SMA filter on: also allow the entry when the last completed 4h SMA is higher (long) / lower (short) than the number of 4h bars before set below. Works next to the '1h SMA rising' alternative: either one is enough.", GroupName = "06 - SMA filter", Order = 4)]
-        public bool AreaSMA4hRising { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 250)]
-        [Display(Name = "...4h SMA rising (long) / falling (short) over (4h bars)", Description = "For the '4h SMA rising' alternative: compare the last completed 4h SMA with this many 4h bars before. 1 = the previous 4h bar.", GroupName = "06 - SMA filter", Order = 5)]
-        public int SMA4hRisingBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "Entries: 15m SMA above (long) / below (short) the 4h SMA", GroupName = "06 - SMA filter", Order = 6)]
-        public bool AreaSMA4h { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0, 10000)]
-        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 1h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 1h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 7)]
-        public int SMA1hMaxBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0, 10000)]
-        [Display(Name = "Duration: no long (short) if the 15m SMA has been below (above) the 4h SMA for more than (15m bars; 0 = off)", Description = "No long when the 15m SMA has been below the 4h SMA for more than this many 15m bars in a row; short the mirror.", GroupName = "06 - SMA filter", Order = 8)]
-        public int SMA4hMaxBars { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(0, 10000)]
-        [Display(Name = "Time exit: after (minutes from entry; 0 = off)", GroupName = "07 - Exits", Order = 0)]
-        public int TimeExitMinutes { get; set; }
-
-        [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Time exit: unless the best move reached (% of entry price, NATR; 0 = always exit)", Description = "At 7000: 0.1 = 7 points, 0.2 = 14 points.", GroupName = "07 - Exits", Order = 1)]
-        public double TimeExitMinNATR { get; set; }
+        [Display(Name = "Max distance: 15m SMA above (long) / below (short) the 1h SMA, at most (x ATR(14) of the chart bars; 0 = off)", Description = "No entry when the 15m SMA is further than this many ATR(14) of the chart bars from the 1h SMA in the trade's direction. Works with or without the 1h SMA filter above. 2.0 tested best (replica 2022-2026).", GroupName = "06 - SMA filter", Order = 2)]
+        public double SMA1hMaxDistATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "VWAP: long only above (short only below) the session VWAP", Description = "The close of the bar that triggers the entry must be above (long) / below (short) the session VWAP of the 1m bars since the session start. Shown as the plot 'VWAP' when on.", GroupName = "06 - SMA filter", Order = 3)]
+        public bool EntryVwap { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
