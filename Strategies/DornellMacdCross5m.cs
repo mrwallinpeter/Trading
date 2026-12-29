@@ -47,6 +47,9 @@ namespace NinjaTrader.NinjaScript.Strategies
     //     it is below Min1hSlope (0 = the 1h SMA must not have fallen over SlopeBars bars, long).
     //     Max distance (SMA1hMaxDistATR, 0 = off): no long when the 15m SMA is more than that many
     //     ATR(14) of the 15m bars above the 1h SMA (short: below).
+    //   5m SMA slope (Min5mSlopeOn): slope = (chart SMA(SMAPeriod) now - Slope5mBars bars before)
+    //     / Slope5mBars / ATR(ATRPeriod), in ATR per chart bar, signed in the trade's direction; no entry
+    //     when it is below Min5mSlope (e.g. -0.09: no long while the 5m SMA falls faster than that).
     //   ATR filter (MinATR / MaxATR, points, 0 = off): no entry when ATR(ATRPeriod) of the chart bars
     //     on the signal bar is below MinATR or above MaxATR.
     //   Entry hours (EntryFrom = EntryTo = always): chart time, HHMM, may span midnight.
@@ -109,6 +112,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                 SignalType = DornellSignal5m.SmaBreak;
                 SMAPeriod = 20;
+                Min5mSlopeOn = false; Slope5mBars = 3; Min5mSlope = -0.09;
                 MACDFast = 5; MACDSlow = 36; MACDSmooth = 5;
                 CrossOf = DornellCrossOf.Histogram;
                 Contracts = 1;
@@ -164,9 +168,9 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (CurrentBars[FifteenSeries] >= SMA15mPeriod - 1) Values[2][0] = sma15m[0];
             UpdateArea();
             UpdatePastCrosses();
+            if (CurrentBar >= SMAPeriod - 1) Values[1][0] = sma[0];
             if (SignalType == DornellSignal5m.SmaBreak)
             {
-                if (CurrentBar >= SMAPeriod - 1) Values[1][0] = sma[0];
                 if (CurrentBar < SMAPeriod) return;
             }
             else if (CurrentBar < MACDSlow + MACDSmooth + 1) return;
@@ -183,7 +187,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             if (cross == 0 || entryPending || exitPending) return;
             if (cross > 0 ? !EnableLongs : !EnableShorts) return;
-            string reason = !InEntryHours(Time[0]) ? "time" : AtrRejection() ?? AreaRejection(cross) ?? PastRejection(cross) ?? SMARejection(cross);
+            string reason = !InEntryHours(Time[0]) ? "time" : AtrRejection() ?? AreaRejection(cross) ?? PastRejection(cross) ?? SMARejection(cross) ?? Slope5mRejection(cross);
             string kind = SignalType == DornellSignal5m.SmaBreak ? "break " : "x ";
             if (reason != null)
             {
@@ -295,6 +299,16 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (a < MinArea) return string.Format("area {0:0}<{1:0}", a, MinArea);
             if (MaxArea > 0 && a > MaxArea) return string.Format("area {0:0}>{1:0}", a, MaxArea);
             return null;
+        }
+
+        // 5m SMA slope: (chart SMA now - Slope5mBars bars before) / Slope5mBars / ATR, in the trade's
+        // direction, must be at least Min5mSlope (ATR per chart bar).
+        private string Slope5mRejection(int direction)
+        {
+            if (!Min5mSlopeOn) return null;
+            if (CurrentBar < SMAPeriod - 1 + Slope5mBars || !(atr[0] > 0)) return "5m SMA bars";
+            double slope = direction * (sma[0] - sma[Slope5mBars]) / Slope5mBars / atr[0];
+            return slope < Min5mSlope ? string.Format("5m slope {0:0.00}<{1:0.00}", slope, Min5mSlope) : null;
         }
 
         // SMA filter: the last completed 15m SMA above (long) / below (short) the last completed 1h SMA;
@@ -442,7 +456,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
-        [Display(Name = "SMA break: SMA length (chart bars)", GroupName = "01 - Signal", Order = 1)]
+        [Display(Name = "5m SMA length (chart bars; SMA break signal and 5m slope filter)", GroupName = "01 - Signal", Order = 1)]
         public int SMAPeriod { get; set; }
 
         [NinjaScriptProperty]
@@ -590,6 +604,20 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Range(0.0, 100.0)]
         [Display(Name = "Max distance: 15m SMA beyond the 1h SMA (x ATR(14) of 15m bars, 0 = off)", Description = "No long when the 15m SMA is more than this many ATR above the 1h SMA (short: below). 2.0 in the DornellMomentumStrategy final setup.", GroupName = "05 - SMA filter (15m vs 1h)", Order = 6)]
         public double SMA1hMaxDistATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "5m SMA slope: on", Description = "Standalone: the chart SMA (length in 01 - Signal) must not fall faster than the minimum at the signal bar.", GroupName = "05 - SMA filter (15m vs 1h)", Order = 7)]
+        public bool Min5mSlopeOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "5m SMA slope: over n chart bars", GroupName = "05 - SMA filter (15m vs 1h)", Order = 8)]
+        public int Slope5mBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(-100.0, 100.0)]
+        [Display(Name = "5m SMA slope: minimum (ATR per chart bar, in the trade's direction)", Description = "Slope = (SMA now - n bars before) / n / ATR (ATR length in 02 - Entries). -0.09 = no long while the 5m SMA falls more than 0.09 ATR per bar.", GroupName = "05 - SMA filter (15m vs 1h)", Order = 9)]
+        public double Min5mSlope { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]

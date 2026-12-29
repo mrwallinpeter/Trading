@@ -56,6 +56,14 @@ namespace NinjaTrader.NinjaScript.Strategies
     //     close of the bar that triggered the entry, valid for EntryPullbackBars chart bars. Not
     //     filled by then: cancelled, no trade (label "no pullback").
     //   Long and short trades can each be switched off.
+    //   Size by past 5m crosses (PastSizeOn): every MACD 5/36/5 histogram zero cross of a 5m series gets a
+    //     virtual result: bought (up cross) / sold (down cross) at the 5m cross bar's close, closed at the
+    //     close of the 5m bar where the histogram is at most PastSizeHistExitPct % of its largest bar
+    //     since the cross (or crosses back), in ATR(14) of the 5m bars. Only crosses on 5m bars closing
+    //     from PastSizeFrom up to (not including) PastSizeTo count. At the entry, when the last
+    //     PastSizeCrosses finished results in the trade's direction average at least PastSizeMinAvgATR,
+    //     the trade gets PastSizeGoodContracts, otherwise PastSizeBadContracts (Contracts while there
+    //     are fewer crosses). The partial sales are their percentages of the trade's contracts.
     //   Entry hours (all entries; EntryFrom = EntryTo = always): entries only when decided on a chart
     //     bar closing from EntryFrom up to (not including) EntryTo, chart time, HHMM; may span
     //     midnight (e.g. 2200 to 0100). Open trades are not affected.
@@ -140,6 +148,7 @@ namespace NinjaTrader.NinjaScript.Strategies
     public class DornellMomentumStrategy : Strategy
     {
         private const int MinuteSeries = 4;         // BarsArray[4]: orders and the time exit
+        private const int FiveMinuteSeries = 5;     // BarsArray[5]: 5m, for the size by past 5m crosses
         private const int ResearchATRPeriod = 14;   // ATR of the research export (atr_entry etc.)
 
         private ATR areaAtr;                // ATR the area is measured in
@@ -153,6 +162,15 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         // The trade (reset when the position goes flat).
         private int tradeNumber;
+        private int tradeContracts;         // contracts of the current trade's entry
+        // Size by past 5m crosses: the 5m MACD and ATR, the open virtual cross trade (v5Dir 0 = none)
+        // and the finished results, in ATR, per direction.
+        private MACD macd5;
+        private ATR atr5;
+        private int v5Dir;
+        private double v5Entry, v5Atr, v5Max;
+        private bool v5Counted;
+        private List<double> past5Long, past5Short;
         private string activeSignal;        // unique entry name per trade
         private string activeEntry;         // entry type: Area
         private MacdArea activeMacd;        // the MACD of the trade's entry
@@ -214,7 +232,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double addStop = double.NaN;
         // Written to Parameters.csv so the dashboard shows when trading logic changed between
         // runs. Change it whenever entries, exits or the momentum signal change.
-        private const string CodeVersion = "2026-12-28 v2 cleanup (removed restart, volume start, ROC start, 4h SMA options, 15m SMA slope, 1h slope limit, SMA duration, time exit), add at 1h hand-over, max 15m-1h SMA distance, VWAP filter";
+        private const string CodeVersion = "2026-12-29 v2 + size by past 5m crosses (2026-12-28 v2 cleanup (removed restart, volume start, ROC start, 4h SMA options, 15m SMA slope, 1h slope limit, SMA duration, time exit), add at 1h hand-over, max 15m-1h SMA distance, VWAP filter)";
         private const int ExportVolBars = 3;        // export: short volume SMA length (chart bars)
         private const int ExportVolDays = 20;       // export: days in the volume median
         private static readonly TimeZoneInfo NewYorkZone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
@@ -268,6 +286,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Partial1NATR = 0.17; Partial2NATR = 0.34;
                 StopNATR = 0;
                 AddOnHandover = false; AddContracts = 6;
+                PastSizeOn = false; PastSizeCrosses = 5; PastSizeMinAvgATR = 0; PastSizeGoodContracts = 24; PastSizeBadContracts = 6;
+                PastSizeFrom = 1300; PastSizeTo = 2100; PastSizeHistExitPct = 20;
 
                 ShowSMAChart = ShowSMA15m = ShowSMA1h = ShowSMA4h = true;
                 SMAChartPeriod = SMA15mPeriod = SMA1hPeriod = SMA4hPeriod = 20;
@@ -303,6 +323,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 AddDataSeries(BarsPeriodType.Minute, 60);   // BarsArray[2]
                 AddDataSeries(BarsPeriodType.Minute, 240);  // BarsArray[3]
                 AddDataSeries(BarsPeriodType.Minute, 1);    // BarsArray[4]: orders
+                AddDataSeries(BarsPeriodType.Minute, 5);    // BarsArray[5]: size by past 5m crosses
                 // The add at the 1h hand-over is a second entry of the same trade.
                 if (AddOnHandover && AddContracts > 0 && EntriesPerDirection < 2) EntriesPerDirection = 2;
             }
@@ -344,10 +365,16 @@ namespace NinjaTrader.NinjaScript.Strategies
                 tradeDir = 0;
                 entryPending = false;
                 partialOrders = new Order[2];
-                int partial1 = PartialContracts(Partial1Percent);
-                partialQuantity = new[] { partial1, Math.Min(PartialContracts(Partial2Percent), Contracts - partial1) };
+                macd5 = MACD(BarsArray[FiveMinuteSeries], 5, 36, 5);
+                atr5 = ATR(BarsArray[FiveMinuteSeries], 14);
+                v5Dir = 0;
+                past5Long = new List<double>();
+                past5Short = new List<double>();
+                int smallest = PastSizeOn ? Math.Min(Contracts, Math.Min(PastSizeGoodContracts, PastSizeBadContracts)) : Contracts;
+                SetTradeContracts(smallest);
                 if ((Partial1Percent > 0 && partialQuantity[0] == 0) || (Partial2Percent > 0 && partialQuantity[1] == 0))
                     Print(Name + ": a partial sale is less than one contract and is skipped. Use more contracts.");
+                SetTradeContracts(Contracts);
                 ResetTrade();
                 upShade = MakeShade(Colors.ForestGreen);
                 downShade = MakeShade(Colors.Firebrick);
@@ -373,6 +400,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (!valid) return;
             if (BarsInProgress == MinuteSeries) { UpdateVwap(); ExportPathRow(); ManagePosition(); return; }
             if (BarsInProgress == 1) { CountSMASides(); return; }
+            if (BarsInProgress == FiveMinuteSeries) { UpdatePast5mCrosses(); return; }
             if (BarsInProgress != 0) return;
             PlotTimeframeSMAs();
             if (EntryVwap && !double.IsNaN(vwap)) Values[4][0] = vwap;
@@ -764,18 +792,19 @@ namespace NinjaTrader.NinjaScript.Strategies
             tradeDir = direction;
             activeSignal = entryType + (direction > 0 ? "Long_" : "Short_") + tradeNumber;
             RecordEntryContext(direction);
+            SetTradeContracts(EntryContracts(direction));
             Order entry;
             // Close[0]: the close of the chart bar that triggered the entry.
             if (EntryPullbackATR > 0 && CurrentBars[0] >= ResearchATRPeriod && atr[0] > 0)
             {
                 double price = Instrument.MasterInstrument.RoundToTickSize(Close[0] - direction * EntryPullbackATR * atr[0]);
-                entry = direction > 0 ? EnterLongLimit(MinuteSeries, true, Contracts, price, activeSignal)
-                                      : EnterShortLimit(MinuteSeries, true, Contracts, price, activeSignal);
+                entry = direction > 0 ? EnterLongLimit(MinuteSeries, true, tradeContracts, price, activeSignal)
+                                      : EnterShortLimit(MinuteSeries, true, tradeContracts, price, activeSignal);
                 entryDeadline = CurrentBars[0] + EntryPullbackBars;
             }
             else
-                entry = direction > 0 ? EnterLong(MinuteSeries, Contracts, activeSignal)
-                                      : EnterShort(MinuteSeries, Contracts, activeSignal);
+                entry = direction > 0 ? EnterLong(MinuteSeries, tradeContracts, activeSignal)
+                                      : EnterShort(MinuteSeries, tradeContracts, activeSignal);
             entryOrder = entry;
             entryPending = entry != null;
         }
@@ -966,7 +995,57 @@ namespace NinjaTrader.NinjaScript.Strategies
         }
 
         // A percentage of the trade's contracts, rounded to whole contracts (a half rounds down).
-        private int PartialContracts(double percent) { return (int)Math.Ceiling(Contracts * percent / 100 - 0.5); }
+        private int PartialContracts(double percent) { return (int)Math.Ceiling(tradeContracts * percent / 100 - 0.5); }
+
+        // The trade's contracts and its partial sales.
+        private void SetTradeContracts(int contracts)
+        {
+            tradeContracts = Math.Max(1, contracts);
+            int partial1 = PartialContracts(Partial1Percent);
+            partialQuantity = new[] { partial1, Math.Min(PartialContracts(Partial2Percent), tradeContracts - partial1) };
+        }
+
+        // Size by past 5m crosses: PastSizeGoodContracts when the last PastSizeCrosses finished virtual
+        // results in the trade's direction average at least PastSizeMinAvgATR, else PastSizeBadContracts.
+        private int EntryContracts(int direction)
+        {
+            if (!PastSizeOn) return Contracts;
+            List<double> list = direction > 0 ? past5Long : past5Short;
+            if (list.Count < PastSizeCrosses) return Contracts;
+            double sum = 0;
+            for (int i = list.Count - PastSizeCrosses; i < list.Count; i++) sum += list[i];
+            return sum / PastSizeCrosses >= PastSizeMinAvgATR ? PastSizeGoodContracts : PastSizeBadContracts;
+        }
+
+        // On each 5m bar close: closes the open virtual cross trade when its histogram exit is reached and
+        // records its result (ATR), then opens one at a new histogram zero cross.
+        private void UpdatePast5mCrosses()
+        {
+            int b = FiveMinuteSeries;
+            if (!PastSizeOn || CurrentBars[b] < 5 + 36 + 1) return;
+            double h = macd5.Diff[0], hPrev = macd5.Diff[1];
+            if (v5Dir != 0)
+            {
+                v5Max = Math.Max(v5Max, v5Dir * h);
+                if (v5Dir * h <= PastSizeHistExitPct / 100.0 * v5Max)
+                {
+                    if (v5Counted)
+                    {
+                        List<double> list = v5Dir > 0 ? past5Long : past5Short;
+                        list.Add(v5Dir * (Closes[b][0] - v5Entry) / v5Atr);
+                        if (list.Count > 200) list.RemoveAt(0);
+                    }
+                    v5Dir = 0;
+                }
+            }
+            int c = h > 0 && hPrev <= 0 ? 1 : h < 0 && hPrev >= 0 ? -1 : 0;
+            if (c != 0 && atr5[0] > 0)
+            {
+                v5Dir = c; v5Entry = Closes[b][0]; v5Atr = atr5[0]; v5Max = c * h;
+                int hm = Times[b][0].Hour * 100 + Times[b][0].Minute;
+                v5Counted = PastSizeFrom == PastSizeTo || (PastSizeFrom < PastSizeTo ? hm >= PastSizeFrom && hm < PastSizeTo : hm >= PastSizeFrom || hm < PastSizeTo);
+            }
+        }
 
         private string PartialName(int i) { return "Partial" + (i + 1) + "_" + tradeNumber; }
 
@@ -1604,6 +1683,45 @@ namespace NinjaTrader.NinjaScript.Strategies
         [NinjaScriptProperty]
         [Display(Name = "Add contracts at the hand-over to 1h", Description = "When the trade is handed over to 1h, buy (long) / sell (short) the number of contracts below at market, once per trade. They exit with the rest of the trade; their stop is at the trade's entry price, or the trade's stop when that is tighter (it follows the trailing hand-over stop).", GroupName = "07b - Exits: hand over to higher timeframes", Order = 12)]
         public bool AddOnHandover { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Size by past 5m crosses: on", Description = "Every 5m MACD 5/36/5 histogram zero cross gets a virtual result (bought/sold at the cross bar's close, closed where the 5m histogram falls to the exit % of its largest bar since the cross, in ATR(14) of 5m). When the last n crosses in the trade's direction averaged at least the minimum, the trade gets the 'good' contracts, otherwise the 'bad' contracts.", GroupName = "04b - Size by past 5m crosses", Order = 0)]
+        public bool PastSizeOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 200)]
+        [Display(Name = "Past 5m crosses: n", GroupName = "04b - Size by past 5m crosses", Order = 1)]
+        public int PastSizeCrosses { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(-100.0, 100.0)]
+        [Display(Name = "Past 5m crosses: min average result (ATR of 5m) for the good size", GroupName = "04b - Size by past 5m crosses", Order = 2)]
+        public double PastSizeMinAvgATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 1000)]
+        [Display(Name = "Contracts when good", GroupName = "04b - Size by past 5m crosses", Order = 3)]
+        public int PastSizeGoodContracts { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 1000)]
+        [Display(Name = "Contracts when not good", GroupName = "04b - Size by past 5m crosses", Order = 4)]
+        public int PastSizeBadContracts { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, 2400)]
+        [Display(Name = "Count 5m crosses from (HHMM, chart time; from = to = always)", GroupName = "04b - Size by past 5m crosses", Order = 5)]
+        public int PastSizeFrom { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, 2400)]
+        [Display(Name = "Count 5m crosses to (HHMM, not included)", GroupName = "04b - Size by past 5m crosses", Order = 6)]
+        public int PastSizeTo { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Virtual exit: 5m histogram at most % of its largest bar since the cross", GroupName = "04b - Size by past 5m crosses", Order = 7)]
+        public double PastSizeHistExitPct { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 1000)]
