@@ -34,10 +34,19 @@ namespace NinjaTrader.NinjaScript.Strategies
     //     fully); with AreaDeduct a bar whose histogram shrank is subtracted. Signed in the trade's
     //     direction (negative when the histogram is on the other side of zero). No entry when it is
     //     below MinArea or (MaxArea > 0) above MaxArea.
-    //   1h SMA slope filter (Min1hSlopeOn): slope = (last completed 1h SMA - the one SlopeBars 1h bars
-    //     before) / SlopeBars / SMA x 100, % of price per 1h bar, signed in the trade's direction.
-    //     No entry when the slope is below Min1hSlope (e.g. 0.01 = the 1h SMA rises at least 0.01 %
-    //     per hour for a long; a negative value allows a slightly falling SMA).
+    //   Past crosses filter (PastCrossesOn): every MACD histogram zero cross gets a virtual result, as if
+    //     bought (up cross) / sold (down cross) at the close of the cross bar and closed at the close of
+    //     the bar where the histogram exit (HistExitPct; 0 = the histogram crosses back) would fire, in
+    //     ATR(ATRPeriod) of the cross bar. No entry unless the average of the last PastCrosses results in
+    //     the trade's direction is at least PastMinAvgATR. PastInEntryHours: only crosses inside the
+    //     entry hours count.
+    //   SMA filter (SMAFilterOn): long only when the last completed 15m SMA is above the last completed
+    //     1h SMA, short only below.
+    //   1h slope (Min1hSlopeOn): slope = (last completed 1h SMA - the one SlopeBars 1h bars before)
+    //     / SlopeBars / SMA x 100, % of price per 1h bar, signed in the trade's direction; no entry when
+    //     it is below Min1hSlope (0 = the 1h SMA must not have fallen over SlopeBars bars, long).
+    //     Max distance (SMA1hMaxDistATR, 0 = off): no long when the 15m SMA is more than that many
+    //     ATR(14) of the 15m bars above the 1h SMA (short: below).
     //   ATR filter (MinATR / MaxATR, points, 0 = off): no entry when ATR(ATRPeriod) of the chart bars
     //     on the signal bar is below MinATR or above MaxATR.
     //   Entry hours (EntryFrom = EntryTo = always): chart time, HHMM, may span midnight.
@@ -51,11 +60,15 @@ namespace NinjaTrader.NinjaScript.Strategies
     //   reverse     (ExitOnOppositeCross) the signal fires against the trade (the close breaks back
     //               through the SMA, or the MACD crosses back), at the chart-bar close, filled at the
     //               next 1m open;
+    //   histogram   (HistExitPct, 0 = off) at a chart-bar close, the MACD histogram in the trade's
+    //               direction is at most HistExitPct % of its largest bar since the signal (counts once
+    //               the histogram is on the trade's side), filled at the next 1m open;
     //   session close.
     public class DornellMacdCross5m : Strategy
     {
         private const int HourSeries = 1;       // BarsArray[1]: 60m, for the 1h SMA
         private const int MinuteSeries = 2;     // BarsArray[2]: 1m, orders and the trailing stop
+        private const int FifteenSeries = 3;    // BarsArray[3]: 15m, for the 15m SMA
 
         private MACD macd;
         private SMA sma;
@@ -63,7 +76,14 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double areaHist, area;          // MACD area: last histogram and area since its cross, % of ATR
         private int areaAge;
         private bool areaReady;
-        private SMA sma1h;
+        private double tradeHistMax = double.NaN;   // largest histogram in the trade's direction since the signal
+        // Past crosses: the open virtual cross trade (vDir 0 = none) and the results, in ATR, per direction.
+        private int vDir;
+        private double vEntry, vAtr, vMax;
+        private bool vCounted;
+        private System.Collections.Generic.List<double> pastLong, pastShort;
+        private SMA sma1h, sma15m;
+        private ATR atr15m;
         private bool valid;
 
         // The trade (reset when flat).
@@ -79,7 +99,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (State == State.SetDefaults)
             {
                 Name = "DornellMacdCross5m";
-                Description = "5m SMA breakout (or MACD zero-cross) entries with a 1h SMA slope filter, an ATR limit entry and ATR exits.";
+                Description = "5m SMA breakout (or MACD zero-cross) entries with 15m/1h SMA, MACD area and past-crosses filters, an ATR limit entry and ATR / histogram exits.";
                 Calculate = Calculate.OnBarClose;
                 EntriesPerDirection = 1;
                 EntryHandling = EntryHandling.AllEntries;
@@ -96,31 +116,40 @@ namespace NinjaTrader.NinjaScript.Strategies
                 EntryFrom = 1400; EntryTo = 2100;
                 ATRPeriod = 14;
                 MinATR = 0; MaxATR = 0;
+                PastCrossesOn = false; PastCrosses = 3; PastMinAvgATR = 0.5; PastInEntryHours = true;
+                HistExitPct = 0;
                 AreaFilterOn = false; MinArea = 10; MaxArea = 0; AreaATRPeriod = 2760; AreaHalfLife = 12; AreaDeduct = true;
                 LimitATR = 0.1; LimitBars = 2;
-                Min1hSlopeOn = true; SMA1hPeriod = 20; SlopeBars = 3; Min1hSlope = 0;
+                SMAFilterOn = true; Min1hSlopeOn = true; SlopeBars = 5; Min1hSlope = 0; SMA15mPeriod = 20; SMA1hPeriod = 20; SMA1hMaxDistATR = 0;
                 StopATR = 2; TargetATR = 3; TrailATR = 0;
                 ExitOnOppositeCross = false;
                 ShowRejected = true;
 
                 AddPlot(new Stroke(Brushes.DarkViolet, 2), PlotStyle.Line, "SMA 1h");
                 AddPlot(new Stroke(Brushes.DodgerBlue, 2), PlotStyle.Line, "SMA 5m");
+                AddPlot(new Stroke(Brushes.Orange, 2), PlotStyle.Line, "SMA 15m");
             }
             else if (State == State.Configure)
             {
                 AddDataSeries(BarsPeriodType.Minute, 60);   // BarsArray[1]
                 AddDataSeries(BarsPeriodType.Minute, 1);    // BarsArray[2]
+                AddDataSeries(BarsPeriodType.Minute, 15);   // BarsArray[3]
             }
             else if (State == State.DataLoaded)
             {
-                valid = (SignalType != DornellSignal5m.MacdCross && !AreaFilterOn) || MACDFast < MACDSlow;
+                valid = (SignalType != DornellSignal5m.MacdCross && !AreaFilterOn && !PastCrossesOn && !(HistExitPct > 0)) || MACDFast < MACDSlow;
                 if (!valid) Print(Name + ": MACD fast period must be shorter than slow. Strategy inactive.");
                 macd = MACD(BarsArray[0], MACDFast, MACDSlow, MACDSmooth);
                 sma = SMA(BarsArray[0], SMAPeriod);
                 atr = ATR(BarsArray[0], ATRPeriod);
                 areaAtr = ATR(BarsArray[0], AreaATRPeriod);
                 areaHist = area = 0; areaAge = 0; areaReady = false;
+                vDir = 0;
+                pastLong = new System.Collections.Generic.List<double>();
+                pastShort = new System.Collections.Generic.List<double>();
                 sma1h = SMA(BarsArray[HourSeries], SMA1hPeriod);
+                sma15m = SMA(BarsArray[FifteenSeries], SMA15mPeriod);
+                atr15m = ATR(BarsArray[FifteenSeries], 14);
                 tradeNumber = 0;
                 ResetTrade();
             }
@@ -132,7 +161,9 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (BarsInProgress == MinuteSeries) { TrailStop(); return; }
             if (BarsInProgress != 0) return;
             if (CurrentBars[HourSeries] >= SMA1hPeriod - 1) Values[0][0] = sma1h[0];
+            if (CurrentBars[FifteenSeries] >= SMA15mPeriod - 1) Values[2][0] = sma15m[0];
             UpdateArea();
+            UpdatePastCrosses();
             if (SignalType == DornellSignal5m.SmaBreak)
             {
                 if (CurrentBar >= SMAPeriod - 1) Values[1][0] = sma[0];
@@ -142,14 +173,17 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             CancelStaleEntry();
             int cross = Cross();
+            if (!double.IsNaN(tradeHistMax)) tradeHistMax = Math.Max(tradeHistMax, tradeDir * macd.Diff[0]);
             if (Position.MarketPosition != MarketPosition.Flat)
             {
                 if (ExitOnOppositeCross && cross == -tradeDir && !exitPending) ExitNow("SignalExit");
+                else if (HistExitPct > 0 && !exitPending && tradeHistMax > 0
+                    && tradeDir * macd.Diff[0] <= HistExitPct / 100.0 * tradeHistMax) ExitNow("HistExit");
                 return;
             }
             if (cross == 0 || entryPending || exitPending) return;
             if (cross > 0 ? !EnableLongs : !EnableShorts) return;
-            string reason = !InEntryHours(Time[0]) ? "time" : AtrRejection() ?? AreaRejection(cross) ?? SlopeRejection(cross);
+            string reason = !InEntryHours(Time[0]) ? "time" : AtrRejection() ?? AreaRejection(cross) ?? PastRejection(cross) ?? SMARejection(cross);
             string kind = SignalType == DornellSignal5m.SmaBreak ? "break " : "x ";
             if (reason != null)
             {
@@ -212,6 +246,46 @@ namespace NinjaTrader.NinjaScript.Strategies
             areaReady = true;
         }
 
+        // Virtual result of each MACD histogram zero cross: from the cross bar's close to the close of the bar
+        // where the histogram exit would fire (HistExitPct; 0 = the histogram crosses back), in ATR.
+        private void UpdatePastCrosses()
+        {
+            if (CurrentBar < MACDSlow + MACDSmooth + 1) return;
+            double h = macd.Diff[0], hPrev = macd.Diff[1];
+            if (vDir != 0)
+            {
+                vMax = Math.Max(vMax, vDir * h);
+                if (vDir * h <= HistExitPct / 100.0 * vMax)
+                {
+                    if (vCounted)
+                    {
+                        System.Collections.Generic.List<double> list = vDir > 0 ? pastLong : pastShort;
+                        list.Add(vDir * (Close[0] - vEntry) / vAtr);
+                        if (list.Count > 200) list.RemoveAt(0);
+                    }
+                    vDir = 0;
+                }
+            }
+            int c = h > 0 && hPrev <= 0 ? 1 : h < 0 && hPrev >= 0 ? -1 : 0;
+            if (c != 0 && atr[0] > 0)
+            {
+                vDir = c; vEntry = Close[0]; vAtr = atr[0]; vMax = c * h;
+                vCounted = !PastInEntryHours || InEntryHours(Time[0]);
+            }
+        }
+
+        // The average virtual result of the last PastCrosses crosses in the trade's direction must be at least PastMinAvgATR.
+        private string PastRejection(int direction)
+        {
+            if (!PastCrossesOn) return null;
+            System.Collections.Generic.List<double> list = direction > 0 ? pastLong : pastShort;
+            if (list.Count < PastCrosses) return string.Format("past crosses {0}/{1}", list.Count, PastCrosses);
+            double sum = 0;
+            for (int i = list.Count - PastCrosses; i < list.Count; i++) sum += list[i];
+            double avg = sum / PastCrosses;
+            return avg < PastMinAvgATR ? string.Format("past {0} avg {1:0.00}<{2:0.00} ATR", PastCrosses, avg, PastMinAvgATR) : null;
+        }
+
         // The area in the trade's direction must be at least MinArea and (MaxArea > 0) at most MaxArea.
         private string AreaRejection(int direction)
         {
@@ -223,13 +297,29 @@ namespace NinjaTrader.NinjaScript.Strategies
             return null;
         }
 
-        // The 1h SMA slope in the trade's direction, % of price per 1h bar, must be at least Min1hSlope.
-        private string SlopeRejection(int direction)
+        // SMA filter: the last completed 15m SMA above (long) / below (short) the last completed 1h SMA;
+        // (Min1hSlopeOn) the 1h SMA slope over SlopeBars 1h bars, % of price per 1h bar in the trade's
+        // direction, at least Min1hSlope; and (SMA1hMaxDistATR > 0) the 15m SMA at most that many ATR(14)
+        // of the 15m bars beyond the 1h SMA.
+        private string SMARejection(int direction)
         {
-            if (!Min1hSlopeOn) return null;
-            if (CurrentBars[HourSeries] < SMA1hPeriod - 1 + SlopeBars || !(sma1h[0] > 0)) return "1h SMA bars";
-            double slope = direction * (sma1h[0] - sma1h[SlopeBars]) / SlopeBars / sma1h[0] * 100;
-            return slope < Min1hSlope ? string.Format("1h slope {0:0.000}<{1:0.000}", slope, Min1hSlope) : null;
+            if (!SMAFilterOn && !Min1hSlopeOn && !(SMA1hMaxDistATR > 0)) return null;
+            if (CurrentBars[FifteenSeries] < SMA15mPeriod - 1 || CurrentBars[HourSeries] < SMA1hPeriod - 1 + SlopeBars) return "SMA bars";
+            double s15 = sma15m[0], s1h = sma1h[0];
+            if (SMAFilterOn && direction * (s15 - s1h) <= 0)
+                return direction > 0 ? "15m SMA below 1h" : "15m SMA above 1h";
+            if (Min1hSlopeOn && s1h > 0)
+            {
+                double slope = direction * (s1h - sma1h[SlopeBars]) / SlopeBars / s1h * 100;
+                if (slope < Min1hSlope) return string.Format("1h slope {0:0.000}<{1:0.000}", slope, Min1hSlope);
+            }
+            if (SMA1hMaxDistATR > 0)
+            {
+                if (CurrentBars[FifteenSeries] < 14 || !(atr15m[0] > 0)) return "SMA bars";
+                double dist = direction * (s15 - s1h) / atr15m[0];
+                if (dist > SMA1hMaxDistATR) return string.Format("15m-1h SMA {0:0.0}>{1:0.0} ATR", dist, SMA1hMaxDistATR);
+            }
+            return null;
         }
 
         private void SubmitEntry(int direction)
@@ -239,6 +329,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             tradeNumber++;
             tradeDir = direction;
             tradeAtr = atr[0];
+            tradeHistMax = direction * macd.Diff[0];
             signal = (direction > 0 ? "Long_" : "Short_") + tradeNumber;
             if (LimitATR > 0)
             {
@@ -310,7 +401,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         {
             entryPending = exitPending = false;
             entryOrder = stopOrder = targetOrder = null;
-            tradeAtr = entryPrice = bestPrice = stopPrice = targetPrice = double.NaN;
+            tradeAtr = entryPrice = bestPrice = stopPrice = targetPrice = tradeHistMax = double.NaN;
         }
 
         protected override void OnExecutionUpdate(Execution execution, string executionId, double price,
@@ -333,7 +424,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (order.Name == signal && Order.IsTerminalState(orderState)) entryPending = false;
             if (order.Name == StopName) stopOrder = Order.IsTerminalState(orderState) ? null : order;
             if (order.Name == TargetName) targetOrder = Order.IsTerminalState(orderState) ? null : order;
-            if (order.Name == "SignalExit" && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected)) exitPending = false;
+            if ((order.Name == "SignalExit" || order.Name == "HistExit") && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected)) exitPending = false;
         }
 
         protected override void OnPositionUpdate(Position position, double averagePrice, int quantity, MarketPosition marketPosition)
@@ -450,45 +541,82 @@ namespace NinjaTrader.NinjaScript.Strategies
         public bool AreaDeduct { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "1h SMA slope filter: on", GroupName = "04 - 1h SMA slope filter", Order = 0)]
+        [Display(Name = "Past crosses filter: on", Description = "Each MACD histogram zero cross gets a virtual result: bought/sold at the cross bar's close, closed where the histogram exit (06 - Exits; 0 = the histogram crosses back) would fire, in ATR. Entry only when the last n crosses in the trade's direction averaged at least the minimum.", GroupName = "04 - Past crosses filter", Order = 0)]
+        public bool PastCrossesOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 200)]
+        [Display(Name = "Past crosses: n (last crosses in the trade's direction)", GroupName = "04 - Past crosses filter", Order = 1)]
+        public int PastCrosses { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(-100.0, 100.0)]
+        [Display(Name = "Past crosses: min average result (ATR)", GroupName = "04 - Past crosses filter", Order = 2)]
+        public double PastMinAvgATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Past crosses: count only crosses inside the entry hours", GroupName = "04 - Past crosses filter", Order = 3)]
+        public bool PastInEntryHours { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "SMA filter: long only when the 15m SMA is above the 1h SMA (short: below)", GroupName = "05 - SMA filter (15m vs 1h)", Order = 0)]
+        public bool SMAFilterOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "1h slope: on", GroupName = "05 - SMA filter (15m vs 1h)", Order = 1)]
         public bool Min1hSlopeOn { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 1000)]
-        [Display(Name = "1h SMA: length (1h bars)", GroupName = "04 - 1h SMA slope filter", Order = 1)]
-        public int SMA1hPeriod { get; set; }
-
-        [NinjaScriptProperty]
         [Range(1, 250)]
-        [Display(Name = "Slope over (1h bars)", GroupName = "04 - 1h SMA slope filter", Order = 2)]
+        [Display(Name = "1h slope: over n 1h bars", GroupName = "05 - SMA filter (15m vs 1h)", Order = 2)]
         public int SlopeBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(-100.0, 100.0)]
-        [Display(Name = "Minimum slope (% of price per 1h bar, in the trade's direction)", Description = "Slope = (1h SMA now - n bars before) / n / SMA x 100. 0 = the 1h SMA must not fall (long); 0.01 = rise at least 0.7 points per hour at 7000; a negative value allows a slightly falling SMA.", GroupName = "04 - 1h SMA slope filter", Order = 3)]
+        [Display(Name = "1h slope: minimum (% of price per 1h bar, in the trade's direction)", Description = "Slope = (1h SMA now - n bars before) / n / SMA x 100. 0 = the 1h SMA must not have fallen (long); 0.01 = rise at least 0.7 points per hour at 7000; negative allows a slightly falling SMA.", GroupName = "05 - SMA filter (15m vs 1h)", Order = 3)]
         public double Min1hSlope { get; set; }
 
         [NinjaScriptProperty]
+        [Range(1, 1000)]
+        [Display(Name = "15m SMA: length (15m bars)", GroupName = "05 - SMA filter (15m vs 1h)", Order = 4)]
+        public int SMA15mPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 1000)]
+        [Display(Name = "1h SMA: length (1h bars)", GroupName = "05 - SMA filter (15m vs 1h)", Order = 5)]
+        public int SMA1hPeriod { get; set; }
+
+        [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Stop: x ATR from the entry (0 = off)", GroupName = "05 - Exits", Order = 0)]
+        [Display(Name = "Max distance: 15m SMA beyond the 1h SMA (x ATR(14) of 15m bars, 0 = off)", Description = "No long when the 15m SMA is more than this many ATR above the 1h SMA (short: below). 2.0 in the DornellMomentumStrategy final setup.", GroupName = "05 - SMA filter (15m vs 1h)", Order = 6)]
+        public double SMA1hMaxDistATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Stop: x ATR from the entry (0 = off)", GroupName = "06 - Exits", Order = 0)]
         public double StopATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Target: x ATR from the entry (0 = off)", GroupName = "05 - Exits", Order = 1)]
+        [Display(Name = "Target: x ATR from the entry (0 = off)", GroupName = "06 - Exits", Order = 1)]
         public double TargetATR { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]
-        [Display(Name = "Trailing stop: x ATR behind the best price (0 = off)", Description = "Follows the best 1m high (long) / low (short) since entry; only moves in the trade's favour.", GroupName = "05 - Exits", Order = 2)]
+        [Display(Name = "Trailing stop: x ATR behind the best price (0 = off)", Description = "Follows the best 1m high (long) / low (short) since entry; only moves in the trade's favour.", GroupName = "06 - Exits", Order = 2)]
         public double TrailATR { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Exit when the signal reverses", Description = "SmaBreak: the bar closes back through the SMA. MacdCross: the MACD crosses zero against the trade.", GroupName = "05 - Exits", Order = 3)]
+        [Display(Name = "Exit when the signal reverses", Description = "SmaBreak: the bar closes back through the SMA. MacdCross: the MACD crosses zero against the trade.", GroupName = "06 - Exits", Order = 3)]
         public bool ExitOnOppositeCross { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "Show rejected entries", GroupName = "06 - Chart display", Order = 0)]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Histogram exit: % of the largest histogram since the signal (0 = off)", Description = "At a chart-bar close: exit when the MACD histogram in the trade's direction has fallen to at most this % of its largest bar since the signal. Also sets where the past crosses' virtual trades close.", GroupName = "06 - Exits", Order = 4)]
+        public double HistExitPct { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Show rejected entries", GroupName = "07 - Chart display", Order = 0)]
         public bool ShowRejected { get; set; }
         #endregion
     }
