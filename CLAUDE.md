@@ -32,4 +32,7 @@ python TestScripts/<folder>/<script>.py
 
 ## Folder layout
 
+NinjaTrader strategies are in `Strategies/`. Copies of their Strategy Analyzer templates are in `NinjaTraderTemplates/Strategy/<Strategy>/`; NinjaTrader itself reads them from `Documents\NinjaTrader 8\templates\Strategy\<Strategy>\`, so copy a template there to use it (`Dornell_Baseline.xml` for the 15m strategy, `Dornell5m_PastCrosses.xml` for the 5m).
+
+
 `01` data validation, `02` signal vs random benchmark, `03` entry momentum features, `04` prior trend and range context, `05` volatility and market regime, `06` multi-timeframe, `07` session timing, holding period and walk-forward, `08` risk management (MAE/MFE, stops), `09` Random Forest, `10` LLM chart analysis, `11` cross-market portability, `12` Python replica of DornellMomentumStrategy and DornellMacdCross5m (run from its own folder; `SYM`/`TF` env vars; see its README). New scripts go in the matching folder, and that folder's `README.txt` should be updated.
