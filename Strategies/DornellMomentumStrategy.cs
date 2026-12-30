@@ -84,6 +84,10 @@ namespace NinjaTrader.NinjaScript.Strategies
     //   Max SMA distance (all entries; SMA1hMaxDistATR, 0 = off): no long when the 15m SMA is more
     //     than SMA1hMaxDistATR x ATR(14) of the chart bars above the 1h SMA (short: below), so
     //     entries are skipped when the 15m trend is already stretched far from the 1h.
+    //   Min 1h SMA slope (all entries; SMA1hMinSlopeATR, 0 = off): no long unless the last completed
+    //     1h SMA has risen at least SMA1hMinSlopeATR x ATR(14) of the chart bars per 1h bar, measured
+    //     over the last SMA1hSlopeBars 1h bars (short: fallen). With 1 bar it is the export's
+    //     slope_1h_atr column, so a threshold can be read off earlier runs' Trades.csv.
     //   NATR filters 1 and 2: no entry when NATR = ATR / close x 100 (% of price) of the chart
     //     bars, each filter with its own ATR length, is below its minimum or above its maximum
     //     (0 = off). Filter 2 can look back: it checks ATRFilter2Windows windows, the first at the
@@ -273,6 +277,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ATRFilter2Windows = 1; ATRFilter2Interval = 1;
                 AreaSMA1h = AreaSMA1hRising = false;
                 SMA1hMaxDistATR = 0;
+                SMA1hMinSlopeATR = 0; SMA1hSlopeBars = 1;
                 EntryVwap = false;
                 AreaEntryMinArea = 0; EntryFrom = EntryTo = 0; NoEntryFrom = NoEntryTo = 0;
                 EnableHistExit = true;
@@ -660,7 +665,19 @@ namespace NinjaTrader.NinjaScript.Strategies
         {
             string r = SMACheck(direction, AreaSMA1h, false);
             if (r == "1h SMA" && AreaSMA1hRising && SMA1hRising(direction)) r = null;
-            return r ?? SMADistanceCheck(direction) ?? VwapCheck(direction);
+            return r ?? SMADistanceCheck(direction) ?? SMASlopeCheck(direction) ?? VwapCheck(direction);
+        }
+
+        // Min 1h SMA slope: (1h SMA now - 1h SMA SMA1hSlopeBars 1h bars ago) / SMA1hSlopeBars / ATR(14)
+        // of the chart bars, in the trade's direction, must be at least SMA1hMinSlopeATR (0 = off).
+        private string SMASlopeCheck(int direction)
+        {
+            if (SMA1hMinSlopeATR <= 0) return null;
+            int n = Math.Max(1, SMA1hSlopeBars);
+            if (CurrentBars[2] < SMA1hPeriod - 1 + n || CurrentBars[0] < ResearchATRPeriod || !(atr[0] > 0))
+                return "SMA needs more bars";
+            double slope = direction * (tfSma[2][0] - tfSma[2][n]) / n / atr[0];
+            return slope < SMA1hMinSlopeATR ? string.Format("1h SMA slope {0:0.00}<{1:0.00} ATR", slope, SMA1hMinSlopeATR) : null;
         }
 
         // Session VWAP of the 1m bars, reset on the first 1m bar of each session.
@@ -1592,6 +1609,16 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Range(0.0, 100.0)]
         [Display(Name = "Max distance: 15m SMA above (long) / below (short) the 1h SMA, at most (x ATR(14) of the chart bars; 0 = off)", Description = "No entry when the 15m SMA is further than this many ATR(14) of the chart bars from the 1h SMA in the trade's direction. Works with or without the 1h SMA filter above. 2.0 tested best (replica 2022-2026).", GroupName = "06 - SMA filter", Order = 2)]
         public double SMA1hMaxDistATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Min 1h SMA slope: rising (long) / falling (short) at least (x ATR(14) of the chart bars per 1h bar; 0 = off)", Description = "No entry unless the last completed 1h SMA has moved at least this many ATR(14) of the chart bars per 1h bar in the trade's direction, over the number of 1h bars below. With 1 bar it equals the export column slope_1h_atr. Works with or without the other SMA filters.", GroupName = "06 - SMA filter", Order = 4)]
+        public double SMA1hMinSlopeATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 50)]
+        [Display(Name = "Min 1h SMA slope: measured over (1h bars)", Description = "The slope is (1h SMA now - 1h SMA this many 1h bars ago) / bars. 1 = the last 1h bar only.", GroupName = "06 - SMA filter", Order = 5)]
+        public int SMA1hSlopeBars { get; set; }
 
         [NinjaScriptProperty]
         [Display(Name = "VWAP: long only above (short only below) the session VWAP", Description = "The close of the bar that triggers the entry must be above (long) / below (short) the session VWAP of the 1m bars since the session start. Shown as the plot 'VWAP' when on.", GroupName = "06 - SMA filter", Order = 3)]

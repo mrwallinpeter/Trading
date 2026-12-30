@@ -192,6 +192,9 @@ def filters(mk, i, t_hhmm, t_ny, p, d=1):
     a = mk.atr14[i]
     if p['max_ext'] is not None and d * (mk.s15[i] - mk.s1h[i]) / a > p['max_ext']:
         return 'ext'
+    if p.get('min_1hslope', 0) > 0:                  # NT SMA1hMinSlopeATR (1 bar): 1h SMA change / ATR(14)
+        if mk.i60[i] < 20 or not (d * (mk.s1h[i] - mk.s1h_prev[i]) / a >= p['min_1hslope']):
+            return '1h slope'
     if p['max_area'] is not None and mk.area[i] > p['max_area']:
         return 'area max'
     if p['max_4hslope'] is not None and d * (mk.s4h[i] - mk.s4h_prev[i]) / a > p['max_4hslope']:

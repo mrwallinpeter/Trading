@@ -32,7 +32,7 @@ START, END = '2021-12-10', '2026-12-31'
 # older export lacks.
 DEFAULT_PARAMS = {
     'EntryFrom': '1300', 'EntryTo': '2100', 'NoEntryFrom': '1000', 'NoEntryTo': '1030',
-    'AreaSMA1h': 'True', 'AreaSMA1hRising': 'True', 'MinNATR': '0.1', 'MaxNATR': '0', 'SMA1hMaxDistATR': '2',
+    'AreaSMA1h': 'True', 'AreaSMA1hRising': 'True', 'MinNATR': '0.1', 'MaxNATR': '0', 'SMA1hMinSlopeATR': '0', 'SMA1hMaxDistATR': '2',
     'EntryPullbackATR': '0.1', 'EntryPullbackBars': '2', 'EnableSlopeExit': 'True', 'SlopeExitValue': '-40',
     'SlopeExitBars': '3', 'HistExitPct': '20', 'Htf1hOn': 'True', 'Htf4hOn': 'True', 'HandoverPeakPct': '95',
     'Htf1hHistExitPct': '60', 'Htf4hHistExitPct': '80', 'Htf1hStopATR': '1.5', 'Htf4hStopATR': '2',
@@ -47,16 +47,16 @@ FIXED = {
     'EntryVwap': 'False', 'EnableHistExit': 'True', 'HandoverCondition': 'HistogramAbovePeak',
     'HandoverSMAStacked': 'True', 'HandoverStopATRPeriod': '8', 'HandoverStopTrailing': 'True',
     'HandoverStopNeverWiden': 'True', 'AddOnHandover': 'False', 'PastSizeOn': 'False',
-    'SMA15mPeriod': '20', 'SMA1hPeriod': '20', 'SMA4hPeriod': '20',
+    'SMA15mPeriod': '20', 'SMA1hPeriod': '20', 'SMA4hPeriod': '20', 'SMA1hSlopeBars': '1',
 }
 
 # Every rule off. The histogram exit and the session close stay: they end the trade.
-BARE = dict(entry_from=0, entry_to=2400, noentry=None, sma=False, sma_rising=False, min_natr=0, max_natr=0, max_ext=None,
+BARE = dict(entry_from=0, entry_to=2400, noentry=None, sma=False, sma_rising=False, min_1hslope=0, min_natr=0, max_natr=0, max_ext=None,
             pullback=0, pb_bars=2, slope=None, slopebars=3, peak=1e9, lvl_pct=(60, 80), lvl_k=(1.5, 2.0),
             q=(0, 0), p1=0.1, p2=0.25, xa_p1=1.0, xa_p2=2.5, stop=100.0, xa_stop=0.0)
 # The rules in ladder order (entry filters, entry type, exits) and the replica settings each one sets.
 RULE_KEYS = [
-    ('hours', ['entry_from', 'entry_to']), ('noentry', ['noentry']), ('sma', ['sma', 'sma_rising']),
+    ('hours', ['entry_from', 'entry_to']), ('noentry', ['noentry']), ('sma', ['sma', 'sma_rising', 'min_1hslope']),
     ('natr', ['min_natr', 'max_natr']), ('ext', ['max_ext']), ('pullback', ['pullback', 'pb_bars']),
     ('slope', ['slope', 'slopebars']), ('handover', ['peak', 'lvl_pct', 'lvl_k']),
     ('partials', ['q', 'p1', 'p2', 'xa_p1', 'xa_p2']), ('stop', ['stop', 'xa_stop']),
@@ -120,8 +120,10 @@ def baseline(params):
     ne = (int(f('NoEntryFrom')), int(f('NoEntryTo')))
     rules['noentry'] = dict(noentry=ne if ne[0] != ne[1] else None)
     labels['noentry'] = 'No entry %s-%s New York' % (hhmm(ne[0]), hhmm(ne[1])) if ne[0] != ne[1] else 'No-entry window (off)'
-    rules['sma'] = dict(sma=b('AreaSMA1h'), sma_rising=b('AreaSMA1hRising'))
+    rules['sma'] = dict(sma=b('AreaSMA1h'), sma_rising=b('AreaSMA1hRising'), min_1hslope=f('SMA1hMinSlopeATR'))
     labels['sma'] = ('Trend filter: 15m SMA > 1h SMA' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'Trend filter (off)'
+    if f('SMA1hMinSlopeATR') > 0:
+        labels['sma'] += ', 1h slope >= %g ATR' % f('SMA1hMinSlopeATR')
     rules['natr'] = dict(min_natr=f('MinNATR'), max_natr=f('MaxNATR'))
     labels['natr'] = 'Volatility: NATR(8) ' + natr_range(f('MinNATR'), f('MaxNATR'))
     rules['ext'] = dict(max_ext=f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else None)
@@ -164,7 +166,8 @@ def short_values(params):
     return {
         'hours': '%s-%s' % (hhmm(f('EntryFrom')), hhmm(f('EntryTo'))),
         'noentry': '%s-%s NY' % (hhmm(ne[0]), hhmm(ne[1])) if ne[0] != ne[1] else 'off',
-        'sma': ('15m>1h' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'off',
+        'sma': (('15m>1h' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'off')
+               + (', slope >= %g' % f('SMA1hMinSlopeATR') if f('SMA1hMinSlopeATR') > 0 else ''),
         'natr': natr_range(f('MinNATR'), f('MaxNATR')),
         'ext': '%g ATR' % f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else 'off',
         'pullback': '%g ATR' % f('EntryPullbackATR') if f('EntryPullbackATR') > 0 else 'off',
