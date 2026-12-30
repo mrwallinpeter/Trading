@@ -32,4 +32,4 @@ python TestScripts/<folder>/<script>.py
 
 ## Folder layout
 
-`01` data validation, `02` signal vs random benchmark, `03` entry momentum features, `04` prior trend and range context, `05` volatility and market regime, `06` multi-timeframe, `07` session timing, holding period and walk-forward, `08` risk management (MAE/MFE, stops), `09` Random Forest, `10` LLM chart analysis, `11` cross-market portability. New scripts go in the matching folder, and that folder's `README.txt` should be updated.
+`01` data validation, `02` signal vs random benchmark, `03` entry momentum features, `04` prior trend and range context, `05` volatility and market regime, `06` multi-timeframe, `07` session timing, holding period and walk-forward, `08` risk management (MAE/MFE, stops), `09` Random Forest, `10` LLM chart analysis, `11` cross-market portability, `12` Python replica of DornellMomentumStrategy and DornellMacdCross5m (run from its own folder; `SYM`/`TF` env vars; see its README). New scripts go in the matching folder, and that folder's `README.txt` should be updated.

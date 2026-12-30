@@ -1,0 +1,7 @@
+import sys, os; sys.path.insert(0, '.')
+exec(open('g_deter5m.py').read().split("F = {")[0])                # template pieces on TF bars (M, B, sl5)
+g = run(ret=True, mask=M & ~(sl5 < -0.09), **B)
+g['t'] = pd.to_datetime(g.t); g['x'] = pd.to_datetime(g.x)
+g[['t', 'x', 'net']].to_csv(sys.argv[1] + 'tf%d.csv' % TF, index=False)
+w = g.net[g.net > 0].sum(); l = -g.net[g.net <= 0].sum()
+print('TF %d: %d trades net $%.0f PF %.2f' % (TF, len(g), g.net.sum(), w / l), flush=True)
