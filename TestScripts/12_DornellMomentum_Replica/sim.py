@@ -5,8 +5,8 @@ from data import load, bars
 
 import os
 SYM = os.environ.get('SYM', 'MES')
-TICK = 0.1 if SYM == 'MGC' else 0.25
-PV = {'MES': 5.0, 'MNQ': 2.0, 'MGC': 10.0}[SYM]
+TICK = {'MGC': 0.1, 'MYM': 1.0}.get(SYM, 0.25)
+PV = {'MES': 5.0, 'MNQ': 2.0, 'MGC': 10.0, 'MYM': 0.5}[SYM]
 HTF_SAME = True    # NT: a 60m/240m bar closing with the chart bar is already processed
 COMM = 1.30          # per contract round trip (applied in stats only)
 
@@ -186,6 +186,9 @@ def filters(mk, i, t_hhmm, t_ny, p, d=1):
     if p['min_natr'] > 0:
         if i < 8 or mk.atr8[i] / mk.C[i] * 100 < p['min_natr']:
             return 'natr'
+    if p.get('max_natr', 0) > 0:                     # NT MaxNATR: no entry when NATR(8) is above it
+        if i < 8 or mk.atr8[i] / mk.C[i] * 100 > p['max_natr']:
+            return 'natr'
     a = mk.atr14[i]
     if p['max_ext'] is not None and d * (mk.s15[i] - mk.s1h[i]) / a > p['max_ext']:
         return 'ext'
@@ -223,8 +226,14 @@ def sim_trade(mk, t_dec, i, ref, p, d=1):
         k += 1
     if ke is None:
         return None, dl
-    S = float(rt(fill * (1 - d * p['stop'] / 100)))
-    P = [float(rt(fill * (1 + d * p['p1'] / 100))), float(rt(fill * (1 + d * p['p2'] / 100)))]
+    xa = p.get('exit_atr')      # dict(stop, p1, p2) in ATR(14) of the last chart bar closed at the fill (NT ExitUnit = ATR)
+    if xa:
+        a_f = mk.atr14[max(np.searchsorted(T, t1[ke] - 60_000_000_000, 'right') - 1, 0)]
+        S = float(rt(fill - d * xa['stop'] * a_f)) if xa['stop'] > 0 else -d * 1e12
+        P = [float(rt(fill + d * xa[k_] * a_f)) for k_ in ('p1', 'p2')]
+    else:
+        S = float(rt(fill * (1 - d * p['stop'] / 100)))
+        P = [float(rt(fill * (1 + d * p['p1'] / 100))), float(rt(fill * (1 + d * p['p2'] / 100)))]
     qp = list(p['q']); left = p['contracts']
     exits = []
     stk = mk.stacked if d > 0 else mk.stacked_dn

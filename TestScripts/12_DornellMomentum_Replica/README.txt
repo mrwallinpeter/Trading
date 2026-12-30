@@ -16,13 +16,15 @@ Run from this folder (the scripts use relative imports and exec each other):
     python g_deter5m.py                            5m template + filter tests
 
 Environment variables:
-- SYM = MES (default), MNQ or MGC. Sets the data file, point value and tick size (data.py, sim.py).
+- SYM = MES (default), MNQ, MYM or MGC. Sets the data file, point value and tick size (data.py, sim.py).
 - TF  = bar minutes for the 5m strategy (default 5), e.g. TF=20.
 
 Data (not in the repo), read from C:\Users\mrwal\Dropbox\Trading\NinjaTrader\:
 - MES: MES_SEP26_1MIN.csv + MES_1M_202410_202610.csv (DEC26 price level)
 - MNQ: MNQ_DEC26_1MIN.csv
-- MGC: MGC_1MIN.csv (not exported yet; same format as the MNQ file)
+- MYM: MYM_DEC26_1MIN.csv
+- MGC: MGC_1MIN.csv (same format as the MNQ file)
+Settings added 2026-12-30: max_natr (NT MaxNATR, no entry above it) and exit_atr (stop/targets in ATR).
 The first run builds a cache (<sym>1m.pkl) next to data.py; it is ignored by git.
 
 Commission: $1.30 per contract round trip (sim.COMM). Times are Stockholm local (NT chart time).

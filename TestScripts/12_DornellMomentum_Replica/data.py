@@ -6,7 +6,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SYM = os.environ.get('SYM', 'MES')          # MES (default), MNQ, MGC
 CACHE = os.path.join(HERE, '%s1m.pkl' % SYM.lower())
 FILES = {'MNQ': r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MNQ_DEC26_1MIN.csv',
-         'MGC': r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MGC_1MIN.csv'}
+         'MGC': r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MGC_1MIN.csv',
+         'MYM': r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MYM_DEC26_1MIN.csv'}
 A = r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MES_SEP26_1MIN.csv'
 B = r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MES_1M_202410_202610.csv'
 OFFSET = 67.75   # old file is 67.75 pts below the DEC26 file

@@ -23,7 +23,13 @@ Tabs, for the selected run (compared with another run where it makes sense):
     All runs     every run with the settings it changed from the run before;
     Monte Carlo  resampled or reshuffled trade sequences: chance of a loss, range of
                  equity curves, distributions of the final result and the drawdown;
-    Trades       the trade list.
+    Trades       the trade list;
+    MES vs MGC   the latest run of each instrument side by side (MES and MGC, or the two
+                 instruments with the newest runs): headline numbers after commission, equity,
+                 settings that differ, the % settings in ATR, results by entry hour, year and exit
+                 reason; below that the parameter ladder from the Python replica (ladder.json of
+                 TestScripts/14_Instrument_Profile/ladder.py): profit factor as each rule is turned
+                 on, and what each rule adds. Not tied to the selected run; the filters do not apply.
 Filters for entry type (Area / Cross; Trend / MACD in older runs) and side (long / short) apply to every number.
 
 Dornell_Trade_Paths.py rebuilds the dashboard after each chart, so after a backtest
@@ -46,6 +52,8 @@ import pandas as pd
 
 
 RESEARCH_DIR = Path(r"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\ResearchStatistics")
+# MES vs MGC tab, parameter ladder section: TestScripts/14_Instrument_Profile/ladder.py (Python replica).
+LADDER_FILE = Path(r"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\Testscripts\Instrument_Profile\ladder.json")
 
 # Settings that only change drawing or the export itself; left out of "what changed".
 IGNORED_PARAMS = {
@@ -55,7 +63,8 @@ IGNORED_PARAMS = {
 }
 
 TRADE_COLUMNS = ["id", "dir", "type", "entry", "exit", "pts", "reason", "mfe", "mae", "min", "atr",
-                 "area", "crossage", "smadist", "stack", "atrr", "slope", "bbw", "er", "f1pts", "f1rel", "f1natr", "bbchg", "areaatr", "f2natr", "eprice"]
+                 "area", "crossage", "smadist", "stack", "atrr", "slope", "bbw", "er", "f1pts", "f1rel", "f1natr", "bbchg", "areaatr", "f2natr", "eprice",
+                 "cur", "qty"]   # cur: the trade's P&L in dollars as NinjaTrader reports it (all contracts); qty: contracts
 # Entry conditions (Conditions tab): CSV column -> rounding. Older exports lack them (sent as null).
 CONTEXT_COLUMNS = [("area_bps", 2), ("bars_since_cross", 0),
                    ("sma_dist_atr", 4), ("sma_stack", 0), ("atr_ratio", 4), ("sma_slope_pts", 4), ("bb_width_pts", 2), ("efficiency_ratio", 3), ("atr_f1_points", 2), ("atr_f1_rel", 3), ("atr_f1_natr", 4), ("bb_width_change_pct", 1), ("area_atr_pct", 2), ("atr_f2_natr", 4)]
@@ -126,17 +135,24 @@ def load_runs(root: Path) -> list:
         if t.empty:
             continue
         has_atr = "atr_entry" in t.columns
+        params = read_params(folder)
+        point_value = context_value(params.get("PointValue"), 4)
         rows = []
         for r in t.itertuples():
             atr = float(r.atr_entry) if has_atr and pd.notna(r.atr_entry) and float(r.atr_entry) > 0 else None
+            qty = context_value(r.contracts, 0) if "contracts" in t.columns else None
+            if "currency" in t.columns:
+                cur = context_value(r.currency, 2)
+            else:   # older exports: points per contract x point value x contracts
+                cur = round(float(r.points) * point_value * qty, 2) if point_value and qty else None
             rows.append([
                 int(r.trade_id), int(r.direction), str(r.entry_type),
                 str(r.entry_time), str(r.exit_time), round(float(r.points), 4),
                 str(r.exit_reason), round(float(r.mfe_points), 4), round(float(r.mae_points), 4),
                 round(float(r.minutes), 1), round(atr, 4) if atr else None,
             ] + [context_value(getattr(r, col), d) if col in t.columns else None for col, d in CONTEXT_COLUMNS]
-              + [context_value(r.entry_price, 4) if "entry_price" in t.columns else None])
-        params = read_params(folder)
+              + [context_value(r.entry_price, 4) if "entry_price" in t.columns else None]
+              + [cur, qty])
         try:
             write_paths_js(folder)
         except (OSError, ValueError, KeyError) as ex:
@@ -158,6 +174,19 @@ def load_runs(root: Path) -> list:
     return runs
 
 
+def load_ladder(file: Path):
+    """ladder.json from ladder.py, with the time it was made; None when missing or unreadable."""
+    if not file.exists():
+        return None
+    try:
+        ladder = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as ex:
+        print(f"{file.name} not read: {ex}")
+        return None
+    ladder["made"] = datetime.fromtimestamp(file.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    return ladder
+
+
 def build(root: Path) -> Path:
     runs = load_runs(root)
     if not runs:
@@ -166,6 +195,7 @@ def build(root: Path) -> Path:
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "columns": TRADE_COLUMNS,
         "runs": runs,
+        "ladder": load_ladder(LADDER_FILE),
     }
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     html = TEMPLATE.replace("__DATA__", payload)
@@ -243,8 +273,8 @@ select { font: inherit; color: var(--ink); background: var(--surface); border: 1
 .grid { display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
 .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 16px; min-width: 0; }
 .span-12 { grid-column: span 12; } .span-8 { grid-column: span 8; } .span-4 { grid-column: span 4; }
-.span-6 { grid-column: span 6; }
-@media (max-width: 1100px) { .span-8, .span-4, .span-6 { grid-column: span 12; } }
+.span-6 { grid-column: span 6; } .span-5 { grid-column: span 5; } .span-7 { grid-column: span 7; }
+@media (max-width: 1100px) { .span-8, .span-4, .span-6, .span-5, .span-7 { grid-column: span 12; } }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
 .tile .label { font-size: 12px; color: var(--ink-2); }
 .tile .value { font-size: 26px; font-weight: 600; margin-top: 2px; }
@@ -298,6 +328,8 @@ svg text.ref { font-size: 10px; }
 .player input[type=range] { flex: 1; accent-color: var(--s1); }
 .player .pos { font-variant-numeric: tabular-nums; min-width: 150px; text-align: right; font-weight: 600; }
 .player .btn { min-width: 92px; }
+.ins-grp td { font-weight: 600; color: var(--ink); padding-top: 14px; }
+.ins-pos { color: var(--up); } .ins-neg { color: var(--down); }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -322,6 +354,7 @@ svg text.ref { font-size: 10px; }
     <button role="tab" data-tab="runs">All runs</button>
     <button role="tab" data-tab="montecarlo">Monte Carlo</button>
     <button role="tab" data-tab="trades">Trades</button>
+    <button role="tab" data-tab="instruments">MES vs MGC</button>
   </div>
 
   <section role="tabpanel" id="tab-overview" class="grid">
@@ -453,6 +486,64 @@ svg text.ref { font-size: 10px; }
     <div class="card">
       <h2>Trades in the selected run <span class="sub">(filters apply)</span></h2>
       <div class="scroll"><table id="trades"></table></div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="tab-instruments" hidden>
+    <div class="placeholder" id="insEmpty" hidden>Needs a run of two different instruments (for example MES and MGC) with the export on.</div>
+    <div class="grid" id="insBody">
+      <div class="card span-12">
+        <h2>MES vs MGC: the latest NinjaTrader run of each</h2>
+        <p class="explain" id="insLede"></p>
+        <p class="explain">Each instrument's newest run is used, so a new backtest with the export on replaces it here after the dashboard rebuilds. Dollars are NinjaTrader's P&amp;L of all contracts minus <span id="insComm"></span> commission per contract per round trip (the export has none). ATR = ATR(14) of the chart bars at entry, which puts both instruments on one scale. The run and filters above do not apply to this tab.</p>
+      </div>
+      <div class="card span-5">
+        <h2>Headline numbers</h2>
+        <table id="insHead"></table>
+      </div>
+      <div class="card span-7">
+        <h2>Equity curve <span class="sub">(dollars after commission, by exit time)</span></h2>
+        <div class="legend" id="insLegend"></div>
+        <div id="insEquity"></div>
+      </div>
+      <div class="card span-6">
+        <h2>Settings that differ</h2>
+        <p class="explain">Between the two runs, leaving out the instrument itself. Empty = same template.</p>
+        <div class="scroll" style="max-height:360px"><table id="insDiff"></table></div>
+      </div>
+      <div class="card span-6">
+        <h2>What the settings mean in ATR</h2>
+        <p class="explain">A % of price setting is a different distance in ATR when the instrument's volatility differs. Uses each run's median ATR at entry, in % of the entry price.</p>
+        <table id="insScale"></table>
+      </div>
+      <div class="card span-6">
+        <h2>By entry hour <span class="sub">(chart time)</span></h2>
+        <div class="scroll" style="max-height:520px"><table class="cond" id="insHour"></table></div>
+      </div>
+      <div class="card span-6">
+        <h2>By entry year</h2>
+        <table class="cond" id="insYear"></table>
+        <h2 style="margin-top:18px">By exit reason</h2>
+        <table class="cond" id="insReason"></table>
+      </div>
+      <div class="card span-12">
+        <h2>Parameter ladder <span class="sub">(your latest runs' settings, backtested in the Python replica)</span></h2>
+        <p class="explain" id="ladLede"></p>
+        <p class="explain">Each rule needs its own backtest, so these come from the Python replica of the 15m strategy (long only, after $1.30 commission), over the whole data period. Each instrument's rules and values are taken from its latest NinjaTrader run when the ladder is rerun. They change only when you rerun the ladder: double-click "Update MES vs MGC ladder" on the desktop (or run <code>python ladder.py MES MGC</code> in TestScripts/14_Instrument_Profile). It takes about 2 minutes, rebuilds this dashboard and opens it here.</p>
+        <p class="empty" id="ladEmpty" hidden>No ladder results yet: run <code>python ladder.py MES MGC</code> in TestScripts/14_Instrument_Profile.</p>
+      </div>
+      <div class="card span-6 lad-part">
+        <h2>Profit factor as each rule is turned on</h2>
+        <p class="explain">Cumulative, top to bottom: each row adds one rule to the rows above; the last row is the baseline. Right of the dashed line (PF 1) is profitable. Point at a dot for trades and net.</p>
+        <div class="legend dots" id="ladLegend1"></div>
+        <div id="ladChart"></div>
+      </div>
+      <div class="card span-6 lad-part">
+        <h2>What each rule adds when all the others are on</h2>
+        <p class="explain">Profit factor of the baseline minus the baseline with that one rule taken out. Right = the rule helps, left = it hurts. Does not depend on the ladder's order.</p>
+        <div class="legend dots" id="ladLegend2"></div>
+        <div id="ladRules"></div>
+      </div>
     </div>
   </section>
 
@@ -1793,14 +1884,316 @@ function histogram(box, sorted, refs, xTitle) {
   box.replaceChildren(svg);
 }
 
+// ---- MES vs MGC: the latest run of each instrument --------------------------------------------
+const INS_COMM = 1.30;              // $ per contract per round trip; the export has no commission
+const INS_COLORS = ["--s1", "--s2"];
+const INS_SKIP = new Set(["Instrument", "PointValue", "TickSize", "CodeVersion"]);
+const insRoot = r => (r.instrument || "").split(" ")[0] || "?";
+const insMoney = v => v == null ? "—" : (v < 0 ? "−$" : "$") + Math.abs(Math.round(v)).toLocaleString("en-US");
+const insNum = (v, d = 2) => v === Infinity ? "no losses" : v == null || !isFinite(v) ? "—" : v.toFixed(d);
+const insNet = t => t[C.cur] == null ? null : t[C.cur] - INS_COMM * (t[C.qty] || 0);
+const insAtr = t => t[C.atr] ? t[C.pts] / t[C.atr] : null;
+const insMean = a => { const v = a.filter(x => x != null && isFinite(x)); return v.length ? v.reduce((p, q) => p + q, 0) / v.length : null; };
+const insMedian = a => { const v = a.filter(x => x != null && isFinite(x)).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : null; };
+function insStats(trades) {
+  const net = trades.map(insNet).filter(v => v != null);
+  const win = net.filter(v => v > 0).reduce((a, b) => a + b, 0), loss = -net.filter(v => v < 0).reduce((a, b) => a + b, 0);
+  let cum = 0, peak = 0, dd = 0;
+  for (const t of [...trades].sort((a, b) => a[C.exit] < b[C.exit] ? -1 : 1)) {
+    const v = insNet(t); if (v == null) continue;
+    cum += v; peak = Math.max(peak, cum); dd = Math.max(dd, peak - cum);
+  }
+  return { n: trades.length, net: net.length ? win - loss : null, pf: loss > 0 ? win / loss : (win > 0 ? Infinity : null),
+           gross: trades.some(t => t[C.cur] != null) ? trades.reduce((a, t) => a + (t[C.cur] || 0), 0) : null,
+           win: trades.length ? net.filter(v => v > 0).length / trades.length : null, dd,
+           atr: insMean(trades.map(insAtr)), mfe: insMean(trades.map(t => t[C.atr] ? t[C.mfe] / t[C.atr] : null)),
+           mae: insMean(trades.map(t => t[C.atr] ? t[C.mae] / t[C.atr] : null)), min: insMean(trades.map(t => t[C.min])),
+           natr: insMedian(trades.map(t => t[C.atr] && t[C.eprice] ? t[C.atr] / t[C.eprice] * 100 : null)) };
+}
+function insPick() {   // the latest run of MES and of MGC, else of the two instruments with the newest runs
+  const latest = new Map();
+  for (const r of runs) latest.set(insRoot(r), r);          // runs are in time order
+  const roots = [...latest.keys()].sort((a, b) => latest.get(b).id < latest.get(a).id ? -1 : 1);
+  const order = ["MES", "MGC"].filter(s => latest.has(s));
+  for (const s of roots) if (order.length < 2 && !order.includes(s)) order.push(s);
+  return order.slice(0, 2).map(s => ({ sym: s, run: latest.get(s) }));
+}
+function insCell(tr, text, cls) { const td = el("td", { class: cls || "" }, text); tr.append(td); return td; }
+function insSigned(td, v) { if (v != null) td.classList.add(v >= 0 ? "ins-pos" : "ins-neg"); return td; }
+function insGroupTable(table, picks, keyOf, keys, label) {
+  table.replaceChildren();
+  const h1 = el("tr"); h1.append(el("th"));
+  for (const p of picks) h1.append(el("th", { class: "grp first", colspan: 3 }, p.sym));
+  const h2 = el("tr"); h2.append(el("th", {}, label));
+  for (const p of picks) ["Trades", "Net", "PF"].forEach((h, i) => h2.append(el("th", { class: "num" + (i ? "" : " first") }, h)));
+  table.append(el("thead")); table.tHead.append(h1, h2);
+  const body = el("tbody"); table.append(body);
+  for (const k of keys) {
+    const tr = el("tr"); insCell(tr, String(k));
+    for (const p of picks) {
+      const s = insStats(p.run.trades.filter(t => keyOf(t) === k));
+      insCell(tr, s.n ? String(s.n) : "", "num first" + (s.n && s.n < 10 ? " few" : ""));
+      insSigned(insCell(tr, s.n ? insMoney(s.net) : "", "num" + (s.n && s.n < 10 ? " few" : "")), s.n ? s.net : null);
+      insCell(tr, s.n ? insNum(s.pf) : "", "num" + (s.n && s.n < 10 ? " few" : ""));
+    }
+    body.append(tr);
+  }
+}
+
+function renderInstruments() {
+  const picks = insPick();
+  const ok = picks.length === 2;
+  $("insEmpty").hidden = ok; $("insBody").hidden = !ok;
+  if (!ok) return;
+  $("insComm").textContent = "$" + INS_COMM.toFixed(2);
+  const S = picks.map(p => insStats(p.run.trades));
+  const span = r => { const e = r.trades.map(t => t[C.entry]).sort(); return `${e[0].slice(0, 10)} to ${e[e.length - 1].slice(0, 10)}`; };
+  $("insLede").textContent = picks.map((p, i) => `${p.sym}: run ${p.run.time} (${p.run.instrument}, ${p.run.chart}), ${S[i].n} trades, ${span(p.run)}`).join("  ·  ")
+    + `. ${picks[0].sym} ends at PF ${insNum(S[0].pf)} (${insMoney(S[0].net)}), ${picks[1].sym} at PF ${insNum(S[1].pf)} (${insMoney(S[1].net)}).`;
+
+  // headline table
+  const head = $("insHead"); head.replaceChildren();
+  const hr = el("tr"); hr.append(el("th")); for (const p of picks) hr.append(el("th", { class: "num" }, p.sym));
+  head.append(el("thead")); head.tHead.append(hr);
+  const hb = el("tbody"); head.append(hb);
+  const rows = [
+    ["Trades", s => String(s.n)], ["Net after commission", s => insMoney(s.net), s => s.net], ["Net before commission", s => insMoney(s.gross), s => s.gross],
+    ["Profit factor", s => insNum(s.pf)], ["Win rate", s => s.win == null ? "—" : (s.win * 100).toFixed(0) + "%"],
+    ["Max drawdown", s => insMoney(-s.dd)], ["Avg trade (ATR)", s => insNum(s.atr, 3), s => s.atr],
+    ["Avg best open profit, MFE (ATR)", s => insNum(s.mfe)], ["Avg worst open loss, MAE (ATR)", s => insNum(s.mae)],
+    ["Avg minutes in trade", s => insNum(s.min, 0)], ["ATR at entry (% of price, median)", s => s.natr == null ? "—" : s.natr.toFixed(3) + "%"],
+  ];
+  for (const [label, f, sign] of rows) {
+    const tr = el("tr"); insCell(tr, label);
+    S.forEach(s => { const td = insCell(tr, f(s), "num"); if (sign) insSigned(td, sign(s)); });
+    hb.append(tr);
+  }
+
+  // equity curves
+  legendInto($("insLegend"), picks.map((p, i) => ({ name: `${p.sym} (${p.run.time})`, color: INS_COLORS[i] })));
+  const series = picks.map(p => {
+    let cum = 0;
+    return [...p.run.trades].sort((a, b) => a[C.exit] < b[C.exit] ? -1 : 1)
+      .map(t => { cum += insNet(t) || 0; return { t: Date.parse(t[C.exit].replace(" ", "T")), v: cum }; });
+  });
+  const box = $("insEquity"), W = box.clientWidth || 700, H = 300, m = { l: 64, r: 14, t: 10, b: 28 };
+  const all = series.flat(), t0 = Math.min(...all.map(p => p.t)), t1 = Math.max(...all.map(p => p.t));
+  const lo = Math.min(0, ...all.map(p => p.v)), hi = Math.max(0, ...all.map(p => p.v));
+  const yt = niceTicks(lo, hi, 6), y0 = Math.min(yt[0], lo), y1 = Math.max(yt[yt.length - 1], hi);
+  const x = v => m.l + (v - t0) / (t1 - t0 || 1) * (W - m.l - m.r), y = v => m.t + (1 - (v - y0) / (y1 - y0 || 1)) * (H - m.t - m.b);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": "Equity curves of the two runs in dollars" });
+  for (const v of yt) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, insMoney(v)));
+  }
+  // date axis: years for long runs, months for short ones; as many labels as fit (about 70 px each)
+  const fit = Math.max(2, Math.floor((W - m.l - m.r) / 70));
+  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const ticks = [];
+  if ((t1 - t0) > 730 * 864e5) {
+    for (let yr = new Date(t0).getFullYear() + 1; yr <= new Date(t1).getFullYear(); yr++) ticks.push([new Date(yr, 0, 1), String(yr)]);
+  } else {
+    for (let d = new Date(new Date(t0).getFullYear(), new Date(t0).getMonth() + 1, 1); d.getTime() <= t1; d = new Date(d.getFullYear(), d.getMonth() + 1, 1))
+      ticks.push([d, `${MON[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`]);
+  }
+  const every = Math.max(1, Math.ceil(ticks.length / fit));
+  ticks.forEach(([d, label], i) => {
+    if (i % every) return;
+    svg.append(svgEl("line", { x1: x(d.getTime()), x2: x(d.getTime()), y1: H - m.b, y2: H - m.b + 4, stroke: "var(--axis)" }));
+    svg.append(svgText({ x: x(d.getTime()), y: H - 8, "text-anchor": "middle" }, label));
+  });
+  series.forEach((pts, i) => {
+    if (!pts.length) return;
+    svg.append(svgEl("path", { d: "M" + [{ t: pts[0].t, v: 0 }, ...pts].map(p => `${x(p.t)},${y(p.v)}`).join("L"),
+      fill: "none", stroke: `var(${INS_COLORS[i]})`, "stroke-width": 1.75 }));
+  });
+  const cross = svgEl("line", { y1: m.t, y2: H - m.b, stroke: "var(--ink-2)", visibility: "hidden" }); svg.append(cross);
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }); svg.append(hit);
+  hit.addEventListener("pointermove", ev => {
+    const r = svg.getBoundingClientRect(), tt = t0 + (ev.clientX - r.left - m.l) / (W - m.l - m.r) * (t1 - t0);
+    cross.setAttribute("x1", x(tt)); cross.setAttribute("x2", x(tt)); cross.setAttribute("visibility", "visible");
+    const vals = series.map((pts, i) => { let v = 0; for (const p of pts) { if (p.t > tt) break; v = p.v; } return [picks[i].sym, insMoney(v)]; });
+    tip.replaceChildren(...tipLines(new Date(tt).toISOString().slice(0, 10), vals)); showTip(ev);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+  box.replaceChildren(svg);
+
+  // settings that differ
+  const [a, b] = picks.map(p => p.run);
+  const diffs = diffParams(a, b).filter(([k]) => !INS_SKIP.has(k));
+  const dt = $("insDiff"); dt.replaceChildren();
+  const dh = el("tr"); dh.append(el("th", {}, "Setting"), el("th", {}, picks[0].sym), el("th", {}, picks[1].sym));
+  dt.append(el("thead")); dt.tHead.append(dh);
+  const db = el("tbody"); dt.append(db);
+  if (!diffs.length) { const tr = el("tr"); tr.append(el("td", { colspan: 3, class: "empty" }, "None: both runs use the same settings.")); db.append(tr); }
+  for (const [k, va, vb] of diffs) { const tr = el("tr"); insCell(tr, k); insCell(tr, va ?? "-"); insCell(tr, vb ?? "-"); db.append(tr); }
+
+  // settings in ATR
+  const st = $("insScale"); st.replaceChildren();
+  const sh = el("tr"); sh.append(el("th", {}, "Setting")); for (const p of picks) sh.append(el("th", { class: "num" }, p.sym));
+  st.append(el("thead")); st.tHead.append(sh);
+  const sb = el("tbody"); st.append(sb);
+  const scaleRows = [["Stop loss", "StopNATR", "StopATR"], ["Partial sale 1", "Partial1NATR", "Partial1ATR"],
+                     ["Partial sale 2", "Partial2NATR", "Partial2ATR"], ["Min NATR filter", "MinNATR", null]];
+  for (const [label, pctKey, atrKey] of scaleRows) {
+    const tr = el("tr"); insCell(tr, label);
+    picks.forEach((p, i) => {
+      const r = p.run, atrMode = (r.params.ExitUnit || "PercentOfPrice") === "ATR" && atrKey;
+      const used = label.startsWith("Partial") ? param(r, label.endsWith("1") ? "Partial1Percent" : "Partial2Percent") > 0 : true;
+      let text = "off";
+      if (atrMode) { const v = param(r, atrKey); if (v > 0 && used) text = `${v} ATR (ATR mode) = ${S[i].natr ? (v * S[i].natr).toFixed(3) + " %" : "?"}`; }
+      else { const v = param(r, pctKey); if (v > 0 && used) text = `${v} % = ${S[i].natr ? (v / S[i].natr).toFixed(2) + " ATR" : "?"}`; }
+      insCell(tr, text, "num");
+    });
+    sb.append(tr);
+  }
+
+  // by hour, year, exit reason
+  const hours = [...new Set(picks.flatMap(p => p.run.trades.map(t => +t[C.entry].slice(11, 13))))].sort((p, q) => p - q);
+  insGroupTable($("insHour"), picks, t => +t[C.entry].slice(11, 13), hours, "Hour");
+  const years = [...new Set(picks.flatMap(p => p.run.trades.map(t => t[C.entry].slice(0, 4))))].sort();
+  insGroupTable($("insYear"), picks, t => t[C.entry].slice(0, 4), years, "Year");
+  const reasons = [...new Set(picks.flatMap(p => p.run.trades.map(t => t[C.reason])))].sort();
+  insGroupTable($("insReason"), picks, t => t[C.reason], reasons, "Exit reason");
+  renderLadder();
+}
+
+// ---- parameter ladder (Python replica, ladder.json from TestScripts/14 ladder.py) ---------------
+// general names; each instrument's own values (from its latest run) are in the tooltips and the text above
+const LAD_STEP = { bare: "Bare (all off)", hours: "+ Entry hours", noentry: "+ No-entry window", sma: "+ SMA trend filter",
+  natr: "+ NATR filter", ext: "+ Max SMA distance", pullback: "+ Pullback entry", slope: "+ Slope exit",
+  handover: "+ Hand-over 1h/4h", partials: "+ Partial sales", stop: "+ Stop loss" };
+const LAD_RULE = { hours: "Entry hours", noentry: "No-entry window", sma: "SMA trend filter", natr: "NATR filter",
+  ext: "Max SMA distance", pullback: "Pullback entry", slope: "Slope exit", handover: "Hand-over 1h/4h",
+  partials: "Partial sales", stop: "Stop loss" };
+const ladLabel = (sym, key) => ((DATA.ladder.source || {})[sym] || {}).labels?.[key] || LAD_RULE[key] || key;
+const ladValue = (sym, key) => ((DATA.ladder.source || {})[sym] || {}).values?.[key];
+// y-axis label: the rule's name, and under it each instrument's value in its colour (one grey value when equal)
+function ladValueParts(syms, key) {
+  if (key === "bare") return [];
+  const vals = syms.map(s => ladValue(s, key));
+  if (vals.some(v => v == null)) return [];
+  if (vals.every(v => v === vals[0])) return [[vals[0] + (syms.length > 1 ? " (both)" : ""), "var(--ink-2)"]];
+  return vals.flatMap((v, i) => (i ? [["  ·  ", "var(--ink-2)"]] : []).concat([[`${syms[i]} ${v}`, `var(${INS_COLORS[i]})`]]));
+}
+function ladLabelWidth(syms, keys, names) {   // rough text width (11 px font), before the svg is on the page
+  return Math.max(...keys.map(k => Math.max((names[k] || k).length * 6.3, ladValueParts(syms, k).reduce((a, [t]) => a + t.length * 5.9, 0))));
+}
+function ladYLabel(svg, xRight, yc, name, parts) {
+  svg.append(svgText({ x: xRight, y: parts.length ? yc - 2 : yc + 4, "text-anchor": "end", style: "fill:var(--ink)" }, name));
+  if (!parts.length) return;
+  const t = svgEl("text", { x: xRight, y: yc + 12, "text-anchor": "end", style: "font-size:10.5px" });
+  for (const [text, color] of parts) { const s = svgEl("tspan", { style: `fill:${color}` }); s.textContent = text; t.append(s); }
+  svg.append(t);
+}
+const ladRows = (sym, view) => (DATA.ladder.results[sym] || []).filter(r => r.view === view);
+const ladRow = (sym, view, key) => ladRows(sym, view).find(r => r.key === key) || null;
+const ladBase = sym => ladRow(sym, "ladder", "stop");
+const ladDelta = (sym, key) => { const a = ladBase(sym), b = ladRow(sym, "without", key); return a && b && a.pf != null && b.pf != null ? a.pf - b.pf : null; };
+
+function renderLadder() {
+  const L = DATA.ladder;
+  $("ladEmpty").hidden = !!L;
+  for (const c of document.querySelectorAll(".lad-part")) c.hidden = !L;
+  if (!L) { $("ladLede").textContent = ""; return; }
+  const syms = Object.keys(L.results).slice(0, 2);
+  const ba = ladBase(syms[0]), bb = ladBase(syms[1]);
+  const src = L.source || {};
+  const runTime = name => name ? `${name.slice(0, 4)}-${name.slice(4, 6)}-${name.slice(6, 8)} ${name.slice(9, 11)}:${name.slice(11, 13)}` : null;
+  const from = syms.map(s => {
+    const x = src[s] || {};
+    const what = x.run ? `${s} uses the settings of its run of ${runTime(x.run)}` : `${s} uses the built-in baseline (no run found)`;
+    const vals = x.labels ? ` (${["hours", "stop"].map(k => x.labels[k]).filter(Boolean).join(", ")})` : "";
+    const miss = x.notes && x.notes.length ? `; not reproduced: ${x.notes.join(", ")}` : "";
+    return what + vals + miss;
+  }).join(". ");
+  $("ladLede").textContent = `Replica backtest ${L.start} to ${L.end}, made ${L.made}. ${from}. With all its rules on, ${syms[0]} ends at PF ${insNum(ba && ba.pf)} (${insMoney(ba && ba.net)}) and ${syms[1]} at PF ${insNum(bb && bb.pf)} (${insMoney(bb && bb.net)}).`;
+  legendInto($("ladLegend1"), syms.map((s, i) => ({ name: s, color: INS_COLORS[i] })));
+  legendInto($("ladLegend2"), syms.map((s, i) => ({ name: s, color: INS_COLORS[i] })));
+  ladStepChart($("ladChart"), syms);
+  ladRuleChart($("ladRules"), syms, ladRows(syms[0], "without").map(r => r.key));
+}
+
+function ladStepChart(box, syms) {
+  const steps = ladRows(syms[0], "ladder").map(r => r.key);
+  const W = box.clientWidth || 600, rowH = 40;
+  const m = { l: Math.min(W * 0.5, ladLabelWidth(syms, steps, LAD_STEP) + 14), r: 64, t: 22, b: 6 }, H = m.t + m.b + rowH * steps.length;
+  const all = syms.flatMap(s => ladRows(s, "ladder").map(r => r.pf)).filter(v => v != null);
+  const lo = Math.min(0.8, ...all), hi = Math.max(1.2, ...all);
+  const xt = niceTicks(lo, hi, Math.max(3, Math.floor((W - m.l - m.r) / 70)));
+  const x0 = Math.min(xt[0], lo), x1 = Math.max(xt[xt.length - 1], hi);
+  const x = v => m.l + (v - x0) / (x1 - x0 || 1) * (W - m.l - m.r), y = i => m.t + rowH * (i + 0.5);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": "Profit factor per instrument at each step of the ladder" });
+  for (const v of xt) {
+    svg.append(svgEl("line", { x1: x(v), x2: x(v), y1: m.t - 4, y2: H - m.b, stroke: "var(--grid)" }));
+    svg.append(svgText({ x: x(v), y: m.t - 8, "text-anchor": "middle" }, v.toFixed(1)));
+  }
+  svg.append(svgEl("line", { x1: x(1), x2: x(1), y1: m.t - 4, y2: H - m.b, stroke: "var(--ink-2)", "stroke-dasharray": "4 3", opacity: 0.7 }));
+  steps.forEach((k, i) => ladYLabel(svg, m.l - 10, y(i), LAD_STEP[k] || k, ladValueParts(syms, k)));
+  syms.forEach((s, si) => {
+    const rows = ladRows(s, "ladder").filter(r => r.pf != null), c = `var(${INS_COLORS[si]})`;
+    if (!rows.length) return;
+    const idx = r => steps.indexOf(r.key);
+    svg.append(svgEl("path", { d: "M" + rows.map(r => `${x(r.pf)},${y(idx(r))}`).join("L"), fill: "none", stroke: c, "stroke-width": 1.5, opacity: 0.5 }));
+    for (const r of rows) {
+      const dot = svgEl("circle", { cx: x(r.pf), cy: y(idx(r)), r: 5, fill: c, tabindex: 0 });
+      dot.addEventListener("pointermove", ev => {
+        tip.replaceChildren(...tipLines(`${s} · ${r.key === "bare" ? "every rule off" : "+ " + ladLabel(s, r.key)}`,
+          [["profit factor", insNum(r.pf)], ["net", insMoney(r.net)], ["trades", r.n.toLocaleString("en-US")], ["avg trade (ATR)", insNum(r.avg_atr, 3)]]));
+        showTip(ev);
+      });
+      dot.addEventListener("pointerleave", hideTip);
+      svg.append(dot);
+    }
+    const last = rows[rows.length - 1];
+    svg.append(svgText({ x: x(last.pf) + 9, y: y(idx(last)) + (si ? 14 : -6), style: `fill:${c}` }, `${s} ${insNum(last.pf)}`));
+  });
+  box.replaceChildren(svg);
+}
+
+function ladRuleChart(box, syms, rules) {
+  const W = box.clientWidth || 600, rowH = 40, bh = 11;
+  const m = { l: Math.min(W * 0.5, ladLabelWidth(syms, rules, LAD_RULE) + 14), r: 48, t: 22, b: 6 }, H = m.t + m.b + rowH * rules.length;
+  const vals = rules.flatMap(k => syms.map(s => ladDelta(s, k))).filter(v => v != null);
+  const ext = Math.max(0.1, ...vals.map(Math.abs));
+  const xt = niceTicks(-ext, ext, Math.max(3, Math.floor((W - m.l - m.r) / 70)));
+  const x0 = Math.min(xt[0], -ext), x1 = Math.max(xt[xt.length - 1], ext);
+  const x = v => m.l + (v - x0) / (x1 - x0 || 1) * (W - m.l - m.r);
+  const svg = svgEl("svg", { width: W, height: H, role: "img", "aria-label": "Profit factor each rule adds, per instrument" });
+  for (const v of xt) {
+    svg.append(svgEl("line", { x1: x(v), x2: x(v), y1: m.t - 4, y2: H - m.b, stroke: v === 0 ? "var(--axis)" : "var(--grid)" }));
+    svg.append(svgText({ x: x(v), y: m.t - 8, "text-anchor": "middle" }, (v > 0 ? "+" : "") + v.toFixed(1)));
+  }
+  rules.forEach((k, i) => {
+    const yc = m.t + rowH * (i + 0.5);
+    ladYLabel(svg, m.l - 10, yc, LAD_RULE[k] || k, ladValueParts(syms, k));
+    syms.forEach((s, si) => {
+      const v = ladDelta(s, k); if (v == null) return;
+      const yy = yc - bh - 1 + si * (bh + 2), c = `var(${INS_COLORS[si]})`;
+      const bar = svgEl("rect", { x: Math.min(x(0), x(v)), y: yy, width: Math.max(1, Math.abs(x(v) - x(0))), height: bh, rx: 2, fill: c });
+      const w = ladRow(s, "without", k), b = ladBase(s);
+      bar.addEventListener("pointermove", ev => {
+        tip.replaceChildren(...tipLines(`${s} · ${ladLabel(s, k)}`,
+          [["PF with the rule", insNum(b.pf)], ["PF without it", insNum(w.pf)], ["net without it", insMoney(w.net)]]));
+        showTip(ev);
+      });
+      bar.addEventListener("pointerleave", hideTip);
+      svg.append(bar);
+      svg.append(svgText({ x: x(v) + (v >= 0 ? 4 : -4), y: yy + bh - 1, "text-anchor": v >= 0 ? "start" : "end" }, fmt(v)));
+    });
+  });
+  box.replaceChildren(svg);
+}
+
 // ---- tabs and wiring -------------------------------------------------------------------------
-const TABS = ["overview", "excursion", "replay", "paths", "conditions", "runs", "montecarlo", "trades"];
+const TABS = ["overview", "excursion", "replay", "paths", "conditions", "runs", "montecarlo", "trades", "instruments"];
 let activeTab = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
 function setTab(name) {
   activeTab = name;
   history.replaceState(null, "", "#" + name);
   for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
   for (const t of TABS) $("tab-" + t).hidden = t !== name;
+  document.querySelector(".filters").hidden = name === "instruments";   // run and filters do not apply there
   render();
 }
 function fillSelects() {
@@ -1835,6 +2228,7 @@ function render() {   // only the visible tab is drawn (charts need its width)
   else if (activeTab === "runs") renderRuns(run.id, cmp ? cmp.id : null);
   else if (activeTab === "montecarlo") renderMonteCarlo(run);
   else if (activeTab === "trades") renderTrades(f);
+  else if (activeTab === "instruments") renderInstruments();
 }
 $("generated").textContent = `${runs.length} runs · updated ${DATA.generated} · ${runs[runs.length - 1].instrument}`;
 fillSelects();

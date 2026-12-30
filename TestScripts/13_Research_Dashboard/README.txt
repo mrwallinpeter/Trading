@@ -2,7 +2,11 @@
 =======================
 
 The local research website (dashboard.html: Overview, MAE/MFE, Replay, Trade paths, Conditions,
-All runs, Monte Carlo, Trades) for DornellMomentumStrategy backtests.
+All runs, Monte Carlo, Trades, MES vs MGC) for DornellMomentumStrategy backtests.
+
+The MES vs MGC tab compares the latest run of each instrument (MES and MGC, else the two instruments
+with the newest runs), after $1.30 commission per contract. A new backtest with the export on replaces
+that instrument's run there as soon as the dashboard rebuilds.
 
 - Dornell_Trade_Paths.py: run by DornellMomentumStrategy after each Strategy Analyzer run
   (setting "Chart script", group 10 - Research export). Plots the run's trade paths and then

@@ -22,6 +22,9 @@ namespace NinjaTrader.NinjaScript.Strategies
     // What the optimizer fitness "Dornell: best within limits" ranks by.
     public enum DornellOptimizeTarget { NetProfit, ProfitFactor }
 
+    // Unit of the stop loss and the partial sales: % of the entry price, or ATR(14) of the chart bars at the entry fill.
+    public enum DornellExitUnit { PercentOfPrice, ATR }
+
     // DornellMomentumStrategy, version 2 (rebuilt 2026-12-14). Version 1 is kept in
     // Archive/DornellMomentum_v1_2026-12-14.
     //
@@ -127,6 +130,9 @@ namespace NinjaTrader.NinjaScript.Strategies
     //                   price against the trade (e.g. 0.3 = 21 points at 7050), placed on the
     //                   entry fill; after a partial sale it covers only the contracts left; it
     //                   is cancelled when another exit closes the trade;
+    //   ExitUnit        PercentOfPrice (default) uses the % settings above; ATR uses Partial1ATR /
+    //                   Partial2ATR / StopATR instead, in ATR(14) of the chart bars at the entry
+    //                   fill (0 = off), so one setting scales across instruments and volatility;
     //   session close.
     //
     // Research export (optional, off by default): writes a folder per run with
@@ -285,6 +291,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Partial1Percent = Partial2Percent = 0;
                 Partial1NATR = 0.17; Partial2NATR = 0.34;
                 StopNATR = 0;
+                ExitUnit = DornellExitUnit.PercentOfPrice;
+                Partial1ATR = 1.0; Partial2ATR = 2.5; StopATR = 4.0;   // MES equivalents of 0.10 % / 0.25 % / 0.4 %
                 AddOnHandover = false; AddContracts = 6;
                 PastSizeOn = false; PastSizeCrosses = 5; PastSizeMinAvgATR = 0; PastSizeGoodContracts = 24; PastSizeBadContracts = 6;
                 PastSizeFrom = 1300; PastSizeTo = 2100; PastSizeHistExitPct = 20;
@@ -1049,13 +1057,23 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private string PartialName(int i) { return "Partial" + (i + 1) + "_" + tradeNumber; }
 
+        // Distance from the entry price, in points, of a stop or partial sale: pct % of the entry
+        // price, or atrs x ATR(14) of the chart bars at the entry fill (ExitUnit). 0 = off; also 0
+        // in ATR mode while that ATR is not yet available.
+        private double ExitPoints(double pct, double atrs)
+        {
+            if (ExitUnit == DornellExitUnit.ATR)
+                return atrs > 0 && exportEntryAtr > 0 ? atrs * exportEntryAtr : 0;
+            return pct > 0 ? entryPrice * pct / 100 : 0;
+        }
+
         // Partial sales: limit orders on the 1m series, live until filled or cancelled.
         private void SubmitPartials()
         {
-            double[] points = { entryPrice * Partial1NATR / 100, entryPrice * Partial2NATR / 100 };
+            double[] points = { ExitPoints(Partial1NATR, Partial1ATR), ExitPoints(Partial2NATR, Partial2ATR) };
             for (int i = 0; i < 2; i++)
             {
-                if (partialQuantity[i] <= 0 || (partialOrders[i] != null && !Order.IsTerminalState(partialOrders[i].OrderState))) continue;
+                if (partialQuantity[i] <= 0 || !(points[i] > 0) || (partialOrders[i] != null && !Order.IsTerminalState(partialOrders[i].OrderState))) continue;
                 double price = Instrument.MasterInstrument.RoundToTickSize(entryPrice + tradeDir * points[i]);
                 Order order = tradeDir > 0
                     ? ExitLongLimit(MinuteSeries, true, partialQuantity[i], price, PartialName(i), activeSignal)
@@ -1153,8 +1171,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                     entryTime = time;
                     entryPrice = bestPrice = price;
                     exportEntryAtr = CurrentBars[0] >= ResearchATRPeriod ? atr[0] : double.NaN;
-                    if (StopNATR > 0)
-                        currentStop = Instrument.MasterInstrument.RoundToTickSize(entryPrice - tradeDir * entryPrice * StopNATR / 100);
+                    double stopPoints = ExitPoints(StopNATR, StopATR);
+                    if (stopPoints > 0)
+                        currentStop = Instrument.MasterInstrument.RoundToTickSize(entryPrice - tradeDir * stopPoints);
                 }
                 // The stop is placed on the first fill; a later partial fill resizes it.
                 SubmitStop(execution.Order.Filled);
@@ -1625,6 +1644,25 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Range(0.0, 10.0)]
         [Display(Name = "Stop loss: at (NATR against, % of the entry price; 0 = off)", Description = "A stop order this % of the entry price against the trade, e.g. 0.3 = 21 points at 7050. Placed when the entry fills; after a partial sale it covers the contracts left.", GroupName = "07 - Exits", Order = 11)]
         public double StopNATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Stop and partial sales: in", Description = "PercentOfPrice: use the % of the entry price settings above. ATR: use the ATR settings below, in ATR(14) of the chart bars at the entry fill (the other set is ignored).", GroupName = "07 - Exits", Order = 12)]
+        public DornellExitUnit ExitUnit { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 50.0)]
+        [Display(Name = "ATR: partial sale 1 at (ATR in profit; 0 = off)", Description = "Only when the unit is ATR. 1.0 = 0.10 % on MES (ATR(14) of 15m bars is about 0.1 % of the price).", GroupName = "07 - Exits", Order = 13)]
+        public double Partial1ATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 50.0)]
+        [Display(Name = "ATR: partial sale 2 at (ATR in profit; 0 = off)", Description = "Only when the unit is ATR. 2.5 = 0.25 % on MES.", GroupName = "07 - Exits", Order = 14)]
+        public double Partial2ATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 50.0)]
+        [Display(Name = "ATR: stop loss at (ATR against; 0 = off)", Description = "Only when the unit is ATR. 4.0 = 0.4 % on MES.", GroupName = "07 - Exits", Order = 15)]
+        public double StopATR { get; set; }
 
         [NinjaScriptProperty]
         [Display(Name = "Hand over when the next timeframe's", Description = "HistogramRising: its histogram is higher than one bar of that timeframe ago. HistogramAbovePeak: its histogram is on the trade's side and above the % below of its largest bar since the zero cross. MacdLineRising: its MACD line is higher than one bar of that timeframe ago. All in the trade's direction.", GroupName = "07b - Exits: hand over to higher timeframes", Order = 0)]
