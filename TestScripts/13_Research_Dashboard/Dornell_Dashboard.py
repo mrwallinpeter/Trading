@@ -24,12 +24,15 @@ Tabs, for the selected run (compared with another run where it makes sense):
     Monte Carlo  resampled or reshuffled trade sequences: chance of a loss, range of
                  equity curves, distributions of the final result and the drawdown;
     Trades       the trade list;
-    MES vs MGC   the latest run of each instrument side by side (MES and MGC, or the two
+    Instruments  the latest run of two picked instruments side by side (default MES and MGC, or the two
                  instruments with the newest runs): headline numbers after commission, equity,
                  settings that differ, the % settings in ATR, results by entry hour, year and exit
                  reason; below that the parameter ladder from the Python replica (ladder.json of
                  TestScripts/14_Instrument_Profile/ladder.py): profit factor as each rule is turned
                  on, and what each rule adds. Not tied to the selected run; the filters do not apply.
+    Price chart  15m candles and MACD(5, 36, 5) of a picked instrument over a picked date range, with the
+                 trades of that instrument's newest run; bars come from prices/<SYM>_15m.js, written here from
+                 every <SYM>_1MIN.csv in Dropbox/Trading/NinjaTrader (rewritten only when a CSV is newer).
 Filters for entry type (Area / Cross; Trend / MACD in older runs) and side (long / short) apply to every number.
 
 Dornell_Trade_Paths.py rebuilds the dashboard after each chart, so after a backtest
@@ -174,6 +177,71 @@ def load_runs(root: Path) -> list:
     return runs
 
 
+# Price chart tab: 15m bars of every instrument with a 1m CSV in DATA_DIR, read with the replica's loader
+# (TestScripts/12, which also stitches the two MES files) and written to <research folder>/prices/<SYM>_15m.js.
+DATA_DIR = Path(r"C:\Users\mrwal\Dropbox\Trading\NinjaTrader")
+REPLICA_DIR = Path(__file__).resolve().parent.parent / "12_DornellMomentum_Replica"
+PRICE_TICKS = {"MES": 0.25, "MNQ": 0.25, "M2K": 0.1, "MYM": 1.0, "MGC": 0.1, "SIL": 0.005, "MCL": 0.01,
+               "MBT": 5.0, "M6E": 0.0001}
+
+
+def write_price_files(root: Path) -> list:
+    """Writes prices/<SYM>_15m.js (only when its CSVs are newer) and returns [{sym, file, start, end}].
+    Bars are stamped with their close time (NinjaTrader chart time); prices are whole ticks, the close as a
+    change from the bar before and open / high / low relative to the close, times as minutes since the bar before."""
+    syms = sorted({f.name.split("_")[0].upper() for f in DATA_DIR.glob("*_1MIN.csv")})
+    if not syms or not REPLICA_DIR.exists():
+        return []
+    import importlib
+    import numpy as np
+    sys.path.insert(0, str(REPLICA_DIR))
+    out_dir = root / "prices"
+    out_dir.mkdir(exist_ok=True)
+    listed = []
+    for sym in syms:
+        try:
+            os.environ["SYM"] = sym
+            import data as replica_data
+            replica_data = importlib.reload(replica_data)
+            src = [Path(p) for p in replica_data.source_files()]
+            if not all(p.exists() for p in src):
+                continue
+            out = out_dir / f"{sym}_15m.js"
+            meta = out_dir / f"{sym}_15m.json"
+            if out.exists() and meta.exists() and out.stat().st_mtime >= max(p.stat().st_mtime for p in src):
+                listed.append(json.loads(meta.read_text(encoding="utf-8")))
+                continue
+            cache = Path(replica_data.CACHE)
+            if cache.exists() and cache.stat().st_mtime < max(p.stat().st_mtime for p in src):
+                replica_data.CACHE = str(cache) + ".stale-skip"   # newer CSV: read it, not the old cache
+            cwd = os.getcwd()
+            os.chdir(REPLICA_DIR)          # the loader keeps its cache next to itself
+            try:
+                df = replica_data.load()
+            finally:
+                os.chdir(cwd)
+            df = df.rename(columns=str.lower)
+            b = df.resample("15min", label="right", closed="right").agg(
+                {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+            tick = PRICE_TICKS.get(sym, 0.01)
+            q = {k: np.round(b[k].values / tick).astype(np.int64) for k in ("open", "high", "low", "close")}
+            mins = (b.index.values.astype("datetime64[m]").astype(np.int64))
+            info = {"sym": sym, "file": f"prices/{sym}_15m.js", "tick": tick, "bars": int(len(b)),
+                    "start": str(b.index[0])[:16], "end": str(b.index[-1])[:16]}
+            payload = {"t0": int(mins[0]), "dt": np.diff(mins).tolist(), "tick": tick,
+                       "c0": int(q["close"][0]), "dc": np.diff(q["close"]).tolist(),
+                       "o": (q["open"] - q["close"]).tolist(), "h": (q["high"] - q["close"]).tolist(),
+                       "l": (q["low"] - q["close"]).tolist()}
+            out.write_text("window.PRICES=window.PRICES||{};PRICES[" + json.dumps(sym) + "]="
+                           + json.dumps(payload, separators=(",", ":")) + ";", encoding="utf-8")
+            meta.write_text(json.dumps(info), encoding="utf-8")
+            print(f"price file {out.name}: {info['bars']} bars {info['start']} to {info['end']}")
+            listed.append(info)
+        except Exception as ex:          # a price file must never stop the dashboard
+            print(f"price file for {sym} not written: {ex}")
+    return listed
+
+
 def load_ladder(file: Path):
     """ladder.json from ladder.py, with the time it was made; None when missing or unreadable."""
     if not file.exists():
@@ -196,6 +264,7 @@ def build(root: Path) -> Path:
         "columns": TRADE_COLUMNS,
         "runs": runs,
         "ladder": load_ladder(LADDER_FILE),
+        "prices": write_price_files(root),
     }
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     html = TEMPLATE.replace("__DATA__", payload)
@@ -252,6 +321,9 @@ h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
 .sub { color: var(--ink-2); font-size: 12px; font-weight: 400; }
 .filters { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; margin: 16px 0 14px; }
 .filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-2); }
+input[type=date] { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--ring);
+  border-radius: 6px; padding: 5px 8px; }
+#pxCanvas { display: block; cursor: crosshair; touch-action: none; user-select: none; }
 input[type=number] { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--ring);
   border-radius: 6px; padding: 6px 8px; width: 140px; }
 .btn { font: inherit; font-weight: 600; color: #ffffff; background: var(--s1); border: 0; border-radius: 6px;
@@ -354,7 +426,8 @@ svg text.ref { font-size: 10px; }
     <button role="tab" data-tab="runs">All runs</button>
     <button role="tab" data-tab="montecarlo">Monte Carlo</button>
     <button role="tab" data-tab="trades">Trades</button>
-    <button role="tab" data-tab="instruments">MES vs MGC</button>
+    <button role="tab" data-tab="instruments">Instruments</button>
+    <button role="tab" data-tab="prices">Price chart</button>
   </div>
 
   <section role="tabpanel" id="tab-overview" class="grid">
@@ -490,10 +563,14 @@ svg text.ref { font-size: 10px; }
   </section>
 
   <section role="tabpanel" id="tab-instruments" hidden>
-    <div class="placeholder" id="insEmpty" hidden>Needs a run of two different instruments (for example MES and MGC) with the export on.</div>
+    <form class="filters" id="insForm" style="margin-top:0">
+      <label>Instrument 1 <select id="insA"></select></label>
+      <label>Instrument 2 <select id="insB"></select></label>
+    </form>
+    <div class="placeholder" id="insEmpty" hidden>Needs runs of two different instruments (for example MES and MGC) with the export on. Pick two different instruments above.</div>
     <div class="grid" id="insBody">
       <div class="card span-12">
-        <h2>MES vs MGC: the latest NinjaTrader run of each</h2>
+        <h2 id="insTitle">MES vs MGC: the latest NinjaTrader run of each</h2>
         <p class="explain" id="insLede"></p>
         <p class="explain">Each instrument's newest run is used, so a new backtest with the export on replaces it here after the dashboard rebuilds. Dollars are NinjaTrader's P&amp;L of all contracts minus <span id="insComm"></span> commission per contract per round trip (the export has none). ATR = ATR(14) of the chart bars at entry, which puts both instruments on one scale. The run and filters above do not apply to this tab.</p>
       </div>
@@ -544,6 +621,38 @@ svg text.ref { font-size: 10px; }
         <div class="legend dots" id="ladLegend2"></div>
         <div id="ladRules"></div>
       </div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="tab-prices" hidden>
+    <form class="filters" id="pxForm" style="margin-top:0">
+      <label>Instrument <select id="pxSym"></select></label>
+      <label>From <input type="date" id="pxFrom"></label>
+      <label>To <input type="date" id="pxTo"></label>
+      <label class="check"><input type="checkbox" id="pxTrades" checked> Trades of the instrument's latest run</label>
+      <button class="btn" type="submit">Show</button>
+      <button class="btn" type="button" id="pxPrev" title="Same length, earlier">&larr; Earlier</button>
+      <button class="btn" type="button" id="pxNext" title="Same length, later">Later &rarr;</button>
+      <button class="btn" type="button" id="pxAutoY" title="Fit the price axis to the bars in view">Auto y-axis</button>
+    </form>
+    <div class="card">
+      <h2 id="pxTitle">Price chart</h2>
+      <p class="explain" id="pxInfo"></p>
+      <div class="legend" id="pxLegend"></div>
+      <div id="pxBox" style="position:relative"><canvas id="pxCanvas"></canvas></div>
+      <p class="explain" style="margin-top:8px">15m bars from the 1m CSVs in Dropbox\Trading\NinjaTrader (chart time, Stockholm), the same data as the Python replica; MES is the back-adjusted DEC26 level. Nights and weekends without bars are left out of the time axis. MACD(5, 36, 5) of the 15m closes: MACD line, signal line and histogram (MACD minus signal), computed over the whole file, so the first bars of the chosen period are already settled. Every candle is one 15m bar. The chart opens with the whole period when it fits, else its last part; mouse wheel = zoom in and out, drag = move in time. Price axis (right): drag up / down or use the wheel over it to stretch or squeeze the prices, double-click it or press "Auto y-axis" to fit the bars in view again. Zoomed out to more bars than pixels, a candle combines several bars (the title then says how many). Trades: entry &#9650; and exit &#9679; of the instrument's newest NinjaTrader run, joined by a line (green = profit, red = loss); hover for details. A new 1m export is picked up the next time the dashboard is rebuilt.</p>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2 id="cxTitle">Moves after MACD crosses, by year</h2>
+      <p class="explain">Every MACD(5, 36, 5) histogram zero cross on the 15m bars of the instrument picked above, over its whole file (the dates above do not apply). Move = from the close of the cross bar to the close of the bar where the histogram has turned against the cross the chosen number of bars in a row, in the cross's direction. Each year's crosses are ranked by that move and the top X % shown next to all crosses. ATR = Wilder ATR(14) of the 15m bars at the cross, which puts years and instruments on one scale. Best open = the largest open profit (high for longs, low for shorts) before the end. Bottom X % = the year's worst crosses (the same share); "top ÷ bottom" = how many times bigger the average best move is than the average worst loss, and the two "together" columns add up the moves of both ends and of the middle, which with costs is what trading every cross would give. No costs: about $3 per contract per round trip (commission and a tick of slippage) comes off every move.</p>
+      <form class="filters" id="cxForm" style="margin-top:4px">
+        <label>Top % <input type="number" id="cxTop" value="20" min="1" max="100" step="1" style="width:90px"></label>
+        <label>Side <select id="cxSide"><option value="1">Long crosses (histogram turns positive)</option><option value="-1">Short crosses (histogram turns negative)</option></select></label>
+        <label>End: histogram against the cross, bars in a row <input type="number" id="cxBars" value="2" min="1" max="20" step="1" style="width:90px"></label>
+        <label>Contracts <input type="number" id="cxQty" value="12" min="1" max="1000" step="1" style="width:90px"></label>
+        <button class="btn" type="submit">Update</button>
+      </form>
+      <div class="scroll"><table id="cxTable"></table></div>
     </div>
   </section>
 
@@ -1910,13 +2019,33 @@ function insStats(trades) {
            mae: insMean(trades.map(t => t[C.atr] ? t[C.mae] / t[C.atr] : null)), min: insMean(trades.map(t => t[C.min])),
            natr: insMedian(trades.map(t => t[C.atr] && t[C.eprice] ? t[C.atr] / t[C.eprice] * 100 : null)) };
 }
-function insPick() {   // the latest run of MES and of MGC, else of the two instruments with the newest runs
+function insLatest() {   // instrument root -> its newest run (runs are in time order; runs without trades are not loaded)
   const latest = new Map();
-  for (const r of runs) latest.set(insRoot(r), r);          // runs are in time order
+  for (const r of runs) latest.set(insRoot(r), r);
+  return latest;
+}
+function insFillSelects() {   // the two instrument pickers: default MES and MGC (else the newest), remembered in the browser
+  const latest = insLatest();
   const roots = [...latest.keys()].sort((a, b) => latest.get(b).id < latest.get(a).id ? -1 : 1);
   const order = ["MES", "MGC"].filter(s => latest.has(s));
   for (const s of roots) if (order.length < 2 && !order.includes(s)) order.push(s);
-  return order.slice(0, 2).map(s => ({ sym: s, run: latest.get(s) }));
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem("dornellInstruments") || "[]"); } catch (e) { }
+  [$("insA"), $("insB")].forEach((sel, i) => {
+    sel.replaceChildren();
+    for (const s of roots) sel.append(el("option", { value: s }, `${s} (latest run ${latest.get(s).time})`));
+    sel.value = latest.has(saved[i]) ? saved[i] : (order[i] || roots[0] || "");
+    sel.addEventListener("change", () => {
+      try { localStorage.setItem("dornellInstruments", JSON.stringify([$("insA").value, $("insB").value])); } catch (e) { }
+      renderInstruments();
+    });
+  });
+}
+function insPick() {   // the newest run of each of the two picked instruments
+  const latest = insLatest();
+  const syms = [$("insA").value, $("insB").value].filter(s => latest.has(s));
+  if (syms.length === 2 && syms[0] === syms[1]) return [];
+  return syms.map(s => ({ sym: s, run: latest.get(s) }));
 }
 function insCell(tr, text, cls) { const td = el("td", { class: cls || "" }, text); tr.append(td); return td; }
 function insSigned(td, v) { if (v != null) td.classList.add(v >= 0 ? "ins-pos" : "ins-neg"); return td; }
@@ -1945,6 +2074,7 @@ function renderInstruments() {
   const ok = picks.length === 2;
   $("insEmpty").hidden = ok; $("insBody").hidden = !ok;
   if (!ok) return;
+  $("insTitle").textContent = `${picks[0].sym} vs ${picks[1].sym}: the latest NinjaTrader run of each`;
   $("insComm").textContent = "$" + INS_COMM.toFixed(2);
   const S = picks.map(p => insStats(p.run.trades));
   const span = r => { const e = r.trades.map(t => t[C.entry]).sort(); return `${e[0].slice(0, 10)} to ${e[e.length - 1].slice(0, 10)}`; };
@@ -2185,15 +2315,383 @@ function ladRuleChart(box, syms, rules) {
   box.replaceChildren(svg);
 }
 
+// ---- Price chart: 15m candles and MACD(5, 36, 5) of one instrument, from prices/<SYM>_15m.js ----------------
+// Times are NinjaTrader chart time (Stockholm) kept as if UTC, so they print unchanged in any browser time zone.
+const PX = { cache: {}, state: null, hover: -1 };
+const PX_MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const pxPad = v => String(v).padStart(2, "0");
+const pxDay = t => { const d = new Date(t); return `${d.getUTCFullYear()}-${pxPad(d.getUTCMonth() + 1)}-${pxPad(d.getUTCDate())}`; };
+const pxTime = t => { const d = new Date(t); return `${pxDay(t)} ${pxPad(d.getUTCHours())}:${pxPad(d.getUTCMinutes())}`; };
+const pxParse = s => Date.parse(s.replace(" ", "T").slice(0, 19) + "Z");
+const pxFirstAfter = (T, v) => { let lo = 0, hi = T.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T[m] > v) hi = m; else lo = m + 1; } return lo; };
+const pxFirstAtOrAfter = (T, v) => { let lo = 0, hi = T.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T[m] >= v) hi = m; else lo = m + 1; } return lo; };
+
+function pxDecode(raw) {
+  const n = raw.dc.length + 1, tk = raw.tick;
+  const T = new Float64Array(n), O = new Float64Array(n), H = new Float64Array(n), L = new Float64Array(n), Cl = new Float64Array(n);
+  let m = raw.t0, c = raw.c0;
+  for (let i = 0; i < n; i++) {
+    if (i) { m += raw.dt[i - 1]; c += raw.dc[i - 1]; }
+    T[i] = m * 60000; Cl[i] = c * tk; O[i] = (c + raw.o[i]) * tk; H[i] = (c + raw.h[i]) * tk; L[i] = (c + raw.l[i]) * tk;
+  }
+  const ema = (src, len) => {   // NinjaTrader EMA: starts at the first value
+    const k = 2 / (len + 1), out = new Float64Array(src.length); let v = src[0];
+    for (let i = 0; i < src.length; i++) { v = i ? k * src[i] + (1 - k) * v : src[i]; out[i] = v; }
+    return out;
+  };
+  const f = ema(Cl, 5), s = ema(Cl, 36), M = new Float64Array(n);
+  for (let i = 0; i < n; i++) M[i] = f[i] - s[i];
+  const S = ema(M, 5), D = new Float64Array(n);
+  for (let i = 0; i < n; i++) D[i] = M[i] - S[i];
+  const dec = (String(tk).split(".")[1] || "").length;
+  const A = new Float64Array(n);   // Wilder ATR(14)
+  for (let i = 0; i < n; i++) {
+    const tr = i ? Math.max(H[i] - L[i], Math.abs(H[i] - Cl[i - 1]), Math.abs(L[i] - Cl[i - 1])) : H[i] - L[i];
+    A[i] = i ? A[i - 1] + (tr - A[i - 1]) / 14 : tr;
+  }
+  return { n, T, O, H, L, C: Cl, M, S, D, A, tick: tk, dec };
+}
+function pxLoad(sym, done) {
+  const take = () => { if (window.PRICES && PRICES[sym]) { PX.cache[sym] = pxDecode(PRICES[sym]); delete PRICES[sym]; } return PX.cache[sym]; };
+  if (PX.cache[sym] || take()) return done(PX.cache[sym]);
+  const info = (DATA.prices || []).find(p => p.sym === sym);
+  if (!info) return;
+  $("pxInfo").textContent = `Loading ${sym} …`;
+  const s = document.createElement("script");
+  s.src = info.file;
+  s.onload = () => { if (take()) done(PX.cache[sym]); };
+  s.onerror = () => { $("pxInfo").textContent = `Could not load ${info.file}: it should be next to dashboard.html.`; };
+  document.head.append(s);
+}
+function pxFillControls() {
+  const list = DATA.prices || [], sel = $("pxSym");
+  for (const p of list) sel.append(el("option", { value: p.sym }, `${p.sym} (${p.start.slice(0, 10)} to ${p.end.slice(0, 10)})`));
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("dornellPrices") || "{}"); } catch (e) { }
+  sel.value = list.some(p => p.sym === saved.sym) ? saved.sym : (list.some(p => p.sym === "MES") ? "MES" : (list[0] || {}).sym || "");
+  if (saved.from && saved.to) { $("pxFrom").value = saved.from; $("pxTo").value = saved.to; }
+  pxKeepRange();
+}
+function pxKeepRange() {   // a range outside the picked instrument's data becomes its last week
+  const p = (DATA.prices || []).find(q => q.sym === $("pxSym").value);
+  if (!p) return;
+  const f = $("pxFrom").value, t = $("pxTo").value;
+  if (f && t && f <= p.end.slice(0, 10) && t >= p.start.slice(0, 10) && f <= t) return;
+  const end = Date.parse(p.end.slice(0, 10) + "T00:00Z");
+  $("pxTo").value = pxDay(end); $("pxFrom").value = pxDay(end - 6 * 864e5);
+}
+function pxShift(dir) {
+  const f = Date.parse($("pxFrom").value + "T00:00Z"), t = Date.parse($("pxTo").value + "T00:00Z");
+  if (!(t >= f)) return;
+  const span = t - f + 864e5;
+  $("pxFrom").value = pxDay(f + dir * span); $("pxTo").value = pxDay(t + dir * span);
+  renderPrices();
+}
+function renderPrices() {
+  const sym = $("pxSym").value;
+  if (!sym) { $("pxInfo").textContent = "No price files: put a 1m CSV (<SYM>_1MIN.csv) in Dropbox\\Trading\\NinjaTrader and rebuild the dashboard."; return; }
+  try { localStorage.setItem("dornellPrices", JSON.stringify({ sym, from: $("pxFrom").value, to: $("pxTo").value })); } catch (e) { }
+  pxLoad(sym, d => { if ($("pxSym").value === sym && activeTab === "prices") { pxBuild(sym, d); cxRender(sym, d); } });
+}
+function pxBuild(sym, d) {
+  const t0 = Date.parse($("pxFrom").value + "T00:00Z"), t1 = Date.parse($("pxTo").value + "T00:00Z") + 864e5;
+  PX.state = null; PX.hover = -1;
+  const cv = $("pxCanvas");
+  const blank = msg => { $("pxInfo").textContent = msg; cv.width = 0; cv.height = 0; cv.style.height = "0px"; $("pxLegend").replaceChildren(); $("pxTitle").textContent = "Price chart"; };
+  if (!(t1 > t0)) return blank("Pick a From date on or before the To date.");
+  const a = pxFirstAfter(d.T, t0), b = pxFirstAfter(d.T, t1), n = b - a;
+  if (n <= 0) return blank(`No ${sym} bars in that period (data from ${pxTime(d.T[0])} to ${pxTime(d.T[d.n - 1])}).`);
+  // trades of the instrument's newest run that touch the period: bar index of entry and exit
+  const run = insLatest().get(sym), trades = [];
+  if ($("pxTrades").checked && run) {
+    for (const t of run.trades) {
+      const te = pxParse(t[C.entry]), tx = pxParse(t[C.exit]);
+      if (tx < t0 || te > t1 || t[C.eprice] == null) continue;
+      trades.push({ t, ie: pxFirstAtOrAfter(d.T, te), ix: pxFirstAtOrAfter(d.T, tx), pe: t[C.eprice], px: t[C.eprice] + t[C.dir] * t[C.pts], net: insNet(t) });
+    }
+  }
+  const W = $("pxBox").clientWidth || 900, m = { l: 8, r: 78, t: 8 }, plotW = W - m.l - m.r;
+  // first view: the whole period when every candle can be at least 2 px wide, else its last part at 5 px
+  const fit = Math.floor(plotW / 2), vn = n <= fit ? n : Math.floor(plotW / 5);
+  PX.state = { sym, d, a, b, n, trades, run, W, m, hp: 430, gapH: 26, hm: 150, plotW, vs: b - vn, ve: b, yAuto: true, yLo: 0, yHi: 1 };
+  PX.state.H = m.t + PX.state.hp + PX.state.gapH + PX.state.hm + 24;
+  const last = d.C[b - 1], chg = last - d.O[a];
+  let hi = -Infinity, lo = Infinity; for (let i = a; i < b; i++) { if (d.H[i] > hi) hi = d.H[i]; if (d.L[i] < lo) lo = d.L[i]; }
+  $("pxInfo").textContent = `${n} bars · open ${d.O[a].toFixed(d.dec)} · close ${last.toFixed(d.dec)} (${chg >= 0 ? "+" : ""}${chg.toFixed(d.dec)}, ${(chg / d.O[a] * 100).toFixed(2)} %) · high ${hi.toFixed(d.dec)} · low ${lo.toFixed(d.dec)}`
+    + ($("pxTrades").checked ? (run ? ` · ${trades.length} trades of run ${run.time}` : ` · no ${sym} run with trades`) : "")
+    + " · wheel = zoom, drag = move; drag or wheel on the price axis = stretch it, double-click it = auto";
+  legendInto($("pxLegend"), [{ name: "MACD (5, 36, 5)", color: "--s1" }, { name: "Signal", color: "--s2" }]);
+  pxDraw();
+}
+function pxGroups(S) {   // the visible bars, combined only when there are more than 1 per pixel
+  const { d, vs, ve, plotW } = S, n = ve - vs, k = Math.max(1, Math.ceil(n / plotW)), g = Math.ceil(n / k);
+  const G = { o: [], h: [], l: [], c: [], m: [], s: [], d: [], ta: [], tb: [], i0: [], i1: [] };
+  for (let j = 0; j < g; j++) {
+    const i0 = vs + j * k, i1 = Math.min(ve, i0 + k) - 1;
+    let hi = -Infinity, lo = Infinity;
+    for (let i = i0; i <= i1; i++) { if (d.H[i] > hi) hi = d.H[i]; if (d.L[i] < lo) lo = d.L[i]; }
+    G.o.push(d.O[i0]); G.h.push(hi); G.l.push(lo); G.c.push(d.C[i1]);
+    G.m.push(d.M[i1]); G.s.push(d.S[i1]); G.d.push(d.D[i1]); G.ta.push(d.T[i0] - 15 * 60000); G.tb.push(d.T[i1]); G.i0.push(i0); G.i1.push(i1);
+  }
+  return { k, g, G };
+}
+function pxDraw() {
+  const S = PX.state, cv = $("pxCanvas");
+  if (!S) return;
+  const { d, m, hp, gapH, hm, W, H, plotW } = S, dpr = window.devicePixelRatio || 1;
+  const { k, g, G } = pxGroups(S), cw = plotW / g;
+  S.k = k; S.g = g; S.G = G; S.cw = cw;
+  // y range: auto = the visible bars (and visible trade prices), else the range the user stretched
+  if (S.yAuto) {
+    let lo = Math.min(...G.l), hi = Math.max(...G.h);
+    for (const tr of S.trades) { if (tr.ie >= S.vs && tr.ie < S.ve) { lo = Math.min(lo, tr.pe); hi = Math.max(hi, tr.pe); } if (tr.ix >= S.vs && tr.ix < S.ve) { lo = Math.min(lo, tr.px); hi = Math.max(hi, tr.px); } }
+    const pad = (hi - lo) * 0.05 || d.tick * 4; S.yLo = lo - pad; S.yHi = hi + pad;
+  }
+  const mLo0 = Math.min(0, ...G.m, ...G.s, ...G.d), mHi0 = Math.max(0, ...G.m, ...G.s, ...G.d), mPad = (mHi0 - mLo0) * 0.08 || d.tick;
+  const mLo = mLo0 - mPad, mHi = mHi0 + mPad;
+  $("pxTitle").textContent = `${S.sym} 15m · ${pxTime(G.ta[0])} to ${pxTime(G.tb[g - 1])}` + (k > 1 ? ` · zoomed out: each candle = ${k} × 15m bars` : "")
+    + (S.yAuto ? "" : " · y-axis set by hand");
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; cv.style.width = W + "px";
+  const cx = cv.getContext("2d"); cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, W, H);
+  const css = getComputedStyle(document.querySelector(".viz-root")), col = v => css.getPropertyValue(v).trim();
+  const ink = col("--ink"), ink2 = col("--ink-2"), grid = col("--grid"), axis = col("--axis"), up = col("--up"), down = col("--down");
+  const x = j => m.l + (j + 0.5) * cw, right = m.l + plotW;
+  const yP = v => m.t + (1 - (v - S.yLo) / (S.yHi - S.yLo)) * hp;
+  const mTop = m.t + hp + gapH, yM = v => mTop + (1 - (v - mLo) / (mHi - mLo)) * hm;
+  cx.font = "11px system-ui, -apple-system, 'Segoe UI', sans-serif"; cx.textBaseline = "middle"; cx.lineWidth = 1;
+  // time grid and labels: about every 120 px, day and time for short views
+  const spanDays = (G.tb[g - 1] - G.ta[0]) / 864e5, every = Math.max(1, Math.ceil(120 / cw));
+  const lab = t => { const dt = new Date(t), day = `${dt.getUTCDate()} ${PX_MON[dt.getUTCMonth()]}`;
+    return spanDays <= 12 ? `${day} ${pxPad(dt.getUTCHours())}:${pxPad(dt.getUTCMinutes())}` : spanDays <= 500 ? day : `${PX_MON[dt.getUTCMonth()]} ${dt.getUTCFullYear()}`; };
+  cx.textAlign = "center";
+  for (let j = 0; j < g; j += every) {
+    if (x(j) < m.l + 30 || x(j) > right - 30) continue;
+    cx.strokeStyle = grid; cx.beginPath(); cx.moveTo(Math.round(x(j)) + 0.5, m.t); cx.lineTo(Math.round(x(j)) + 0.5, mTop + hm); cx.stroke();
+    cx.fillStyle = ink2; cx.fillText(lab(G.tb[j]), x(j), mTop + hm + 13);
+  }
+  // price grid
+  const pTicks = niceTicks(S.yLo, S.yHi, 8).filter(v => v >= S.yLo && v <= S.yHi);
+  for (const v of pTicks) { cx.strokeStyle = grid; cx.beginPath(); cx.moveTo(m.l, Math.round(yP(v)) + 0.5); cx.lineTo(right, Math.round(yP(v)) + 0.5); cx.stroke(); }
+  // candles (clipped to the price pane, since a stretched axis can push them outside)
+  cx.save(); cx.beginPath(); cx.rect(m.l, m.t, plotW, hp); cx.clip();
+  const bw = Math.max(1, Math.min(16, cw * 0.7));
+  for (let j = 0; j < g; j++) {
+    const c = G.c[j] >= G.o[j] ? up : down, xc = Math.round(x(j)) + 0.5;
+    cx.strokeStyle = c; cx.fillStyle = c;
+    cx.beginPath(); cx.moveTo(xc, yP(G.h[j])); cx.lineTo(xc, yP(G.l[j])); cx.stroke();
+    const y1 = yP(Math.max(G.o[j], G.c[j])), y2 = yP(Math.min(G.o[j], G.c[j]));
+    cx.fillRect(xc - bw / 2, y1, bw, Math.max(1, y2 - y1));
+  }
+  // trades: dashed line from entry to exit, triangle at the entry, dot at the exit
+  S.marks = [];
+  const gOf = i => Math.floor((i - S.vs) / k);
+  for (const tr of S.trades) {
+    const ge = gOf(tr.ie), gx = gOf(tr.ix);
+    if (gx < 0 || ge >= g) continue;
+    const c = tr.net == null ? ink2 : tr.net > 0 ? up : down;
+    const xe = ge < 0 ? m.l : x(ge), xx = gx >= g ? right : x(gx);
+    cx.strokeStyle = c; cx.setLineDash([4, 3]); cx.beginPath(); cx.moveTo(xe, yP(tr.pe)); cx.lineTo(xx, yP(tr.px)); cx.stroke(); cx.setLineDash([]);
+    cx.fillStyle = c;
+    if (ge >= 0) {
+      const ye = yP(tr.pe), s = tr.t[C.dir] > 0 ? 1 : -1;
+      cx.beginPath(); cx.moveTo(xe, ye); cx.lineTo(xe - 6, ye + 9 * s); cx.lineTo(xe + 6, ye + 9 * s); cx.closePath(); cx.fill();
+      S.marks.push({ x: xe, y: ye + 5 * s, tr });
+    }
+    if (gx < g) { cx.beginPath(); cx.arc(xx, yP(tr.px), 4, 0, 2 * Math.PI); cx.fill(); S.marks.push({ x: xx, y: yP(tr.px), tr }); }
+  }
+  cx.restore();
+  // MACD pane: grid, histogram, MACD and signal lines
+  const mTicks = niceTicks(mLo, mHi, 4).filter(v => v >= mLo && v <= mHi);
+  for (const v of mTicks) { cx.strokeStyle = Math.abs(v) < 1e-12 ? axis : grid; cx.beginPath(); cx.moveTo(m.l, Math.round(yM(v)) + 0.5); cx.lineTo(right, Math.round(yM(v)) + 0.5); cx.stroke(); }
+  const zero = yM(0), hwid = Math.max(1, cw * 0.6);
+  cx.globalAlpha = 0.6;
+  for (let j = 0; j < g; j++) { cx.fillStyle = G.d[j] >= 0 ? col("--band-inner") : col("--neg"); const yv = yM(G.d[j]); cx.fillRect(x(j) - hwid / 2, Math.min(yv, zero), hwid, Math.max(1, Math.abs(yv - zero))); }
+  cx.globalAlpha = 1;
+  for (const [arr, v] of [[G.m, "--s1"], [G.s, "--s2"]]) {
+    cx.strokeStyle = col(v); cx.lineWidth = 1.5; cx.beginPath();
+    for (let j = 0; j < g; j++) { if (j) cx.lineTo(x(j), yM(arr[j])); else cx.moveTo(x(j), yM(arr[j])); }
+    cx.stroke();
+  }
+  cx.lineWidth = 1;
+  // y-axes on the right: an axis line, tick marks and labels for price and MACD
+  cx.strokeStyle = axis; cx.beginPath(); cx.moveTo(right + 0.5, m.t); cx.lineTo(right + 0.5, m.t + hp); cx.moveTo(right + 0.5, mTop); cx.lineTo(right + 0.5, mTop + hm); cx.stroke();
+  cx.textAlign = "left"; cx.fillStyle = ink;
+  const pDec = Math.min(d.dec, 4);
+  for (const v of pTicks) { const yy = Math.round(yP(v)) + 0.5; cx.beginPath(); cx.moveTo(right, yy); cx.lineTo(right + 5, yy); cx.stroke(); cx.fillText(v.toFixed(pDec), right + 8, yy); }
+  for (const v of mTicks) { const yy = Math.round(yM(v)) + 0.5; cx.beginPath(); cx.moveTo(right, yy); cx.lineTo(right + 5, yy); cx.stroke(); cx.fillText(Math.abs(v) < 1e-12 ? "0" : String(+v.toPrecision(3)), right + 8, yy); }
+  cx.fillStyle = ink2; cx.fillText("MACD", right + 8, mTop - 9);
+  // last close of the view as a tag on the axis
+  const lc = G.c[g - 1], ly = yP(lc);
+  if (ly >= m.t && ly <= m.t + hp) {
+    cx.fillStyle = G.c[g - 1] >= G.o[g - 1] ? up : down; cx.fillRect(right + 1, ly - 8, m.r - 4, 16);
+    cx.fillStyle = "#ffffff"; cx.fillText(lc.toFixed(pDec), right + 8, ly);
+  }
+  // crosshair with the price at the mouse on the axis
+  if (PX.hover >= 0 && PX.hover < g) {
+    cx.strokeStyle = ink2; cx.globalAlpha = 0.5; cx.setLineDash([3, 3]);
+    cx.beginPath(); cx.moveTo(Math.round(x(PX.hover)) + 0.5, m.t); cx.lineTo(Math.round(x(PX.hover)) + 0.5, mTop + hm);
+    if (PX.my >= m.t && PX.my <= m.t + hp) { cx.moveTo(m.l, PX.my + 0.5); cx.lineTo(right, PX.my + 0.5); }
+    cx.stroke(); cx.setLineDash([]); cx.globalAlpha = 1;
+    if (PX.my >= m.t && PX.my <= m.t + hp) {
+      const v = S.yLo + (1 - (PX.my - m.t) / hp) * (S.yHi - S.yLo);
+      cx.fillStyle = ink2; cx.fillRect(right + 1, PX.my - 8, m.r - 4, 16); cx.fillStyle = col("--surface"); cx.fillText(v.toFixed(pDec), right + 8, PX.my);
+    }
+  }
+  S.x = x; S.yP = yP; S.mTop = mTop; S.right = right;
+}
+// mouse: wheel = zoom time (on the price axis: stretch prices), drag = move, drag on the price axis = stretch prices
+function pxZoomTime(S, factor, atX) {
+  const n = S.ve - S.vs, nn = Math.max(20, Math.min(S.n, Math.round(n * factor)));
+  const frac = Math.min(1, Math.max(0, (atX - S.m.l) / S.plotW)), anchor = S.vs + frac * n;
+  let vs = Math.round(anchor - frac * nn); vs = Math.max(S.a, Math.min(S.b - nn, vs));
+  S.vs = vs; S.ve = vs + nn;
+}
+function pxStretchY(S, factor) {
+  const mid = (S.yLo + S.yHi) / 2, half = (S.yHi - S.yLo) / 2 * factor;
+  S.yAuto = false; S.yLo = mid - half; S.yHi = mid + half;
+}
+function pxWheel(ev) {
+  const S = PX.state; if (!S) return;
+  ev.preventDefault();
+  const r = $("pxCanvas").getBoundingClientRect(), mx = ev.clientX - r.left, f = ev.deltaY > 0 ? 1.15 : 1 / 1.15;
+  if (mx > S.right) pxStretchY(S, f); else pxZoomTime(S, f, mx);
+  hideTip(); pxDraw();
+}
+function pxDown(ev) {
+  const S = PX.state; if (!S) return;
+  const r = $("pxCanvas").getBoundingClientRect();
+  PX.drag = { x: ev.clientX, y: ev.clientY, vs: S.vs, ve: S.ve, lo: S.yLo, hi: S.yHi, axis: ev.clientX - r.left > S.right, yAuto: S.yAuto };
+  $("pxCanvas").setPointerCapture(ev.pointerId);
+}
+function pxUp(ev) { PX.drag = null; try { $("pxCanvas").releasePointerCapture(ev.pointerId); } catch (e) { } }
+function pxMove(ev) {
+  const S = PX.state; if (!S) return;
+  const r = $("pxCanvas").getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const D = PX.drag;
+  if (D) {
+    const dx = ev.clientX - D.x, dy = ev.clientY - D.y;
+    if (D.axis) {   // drag up = stretch (fewer points per pixel), down = squeeze
+      const f = Math.exp(dy / 200), mid = (D.lo + D.hi) / 2, half = (D.hi - D.lo) / 2 * f;
+      S.yAuto = false; S.yLo = mid - half; S.yHi = mid + half;
+    } else {
+      const n = D.ve - D.vs, shift = Math.round(-dx / (S.plotW / n));
+      let vs = Math.max(S.a, Math.min(S.b - n, D.vs + shift)); S.vs = vs; S.ve = vs + n;
+      if (!D.yAuto) { const per = (D.hi - D.lo) / S.hp; S.yLo = D.lo + dy * per; S.yHi = D.hi + dy * per; }
+    }
+    hideTip(); pxDraw(); return;
+  }
+  $("pxCanvas").style.cursor = mx > S.right ? "ns-resize" : "crosshair";
+  const j = Math.floor((mx - S.m.l) / S.cw);
+  PX.my = my;
+  if (j < 0 || j >= S.g || mx > S.right || my > S.mTop + S.hm) { if (PX.hover !== -1) { PX.hover = -1; pxDraw(); } hideTip(); return; }
+  PX.hover = j; pxDraw();
+  const d = S.d, G = S.G, f = v => v.toFixed(d.dec);
+  const mark = (S.marks || []).find(q => Math.abs(q.x - mx) <= 7 && Math.abs(q.y - my) <= 8);
+  if (mark) {
+    const t = mark.tr.t;
+    tip.replaceChildren(...tipLines(`Trade ${t[C.id]} · ${t[C.dir] > 0 ? "long" : "short"} · ${t[C.type]}`, [
+      ["entry " + t[C.entry].slice(0, 16), f(mark.tr.pe)], ["exit " + t[C.exit].slice(0, 16), f(mark.tr.px)],
+      ["points per contract", fmt(t[C.pts])], ["contracts", String(t[C.qty] ?? "—")], ["net after commission", insMoney(mark.tr.net)]],
+      t[C.reason] ? "exit: " + t[C.reason] : ""));
+  } else {
+    const head = S.k > 1 ? `${pxTime(G.ta[j])} to ${pxTime(G.tb[j])}` : `bar closing ${pxTime(G.tb[j])}`;
+    tip.replaceChildren(...tipLines(head, [["open", f(G.o[j])], ["high", f(G.h[j])], ["low", f(G.l[j])], ["close", f(G.c[j])],
+      ["MACD", G.m[j].toPrecision(4)], ["signal", G.s[j].toPrecision(4)], ["histogram", G.d[j].toPrecision(4)]]));
+  }
+  showTip(ev);
+}
+// ---- Moves after MACD crosses, by year (table under the price chart) ----------------------------------
+const PX_PV = { MES: 5, MNQ: 2, M2K: 5, MYM: 0.5, MGC: 10, SIL: 1000, MCL: 100, MBT: 0.1, M6E: 12500 };   // $ per point per contract
+function cxMoves(d, dir, against) {   // every cross of one side: year, move (points), % of price, ATR, bars, best open
+  const out = [], Hs = d.D;
+  for (let i = 40; i < d.n - 1; i++) {
+    if (!(dir * Hs[i] > 0 && dir * Hs[i - 1] <= 0)) continue;
+    let j = i + 1, run = 0, best = -Infinity;
+    for (; j < d.n; j++) {
+      best = Math.max(best, dir > 0 ? d.H[j] - d.C[i] : d.C[i] - d.L[j]);
+      run = dir * (Hs[j] - Hs[j - 1]) < 0 ? run + 1 : 0;
+      if (run >= against) break;
+    }
+    if (j >= d.n) break;
+    const mv = dir * (d.C[j] - d.C[i]);
+    out.push({ y: new Date(d.T[i]).getUTCFullYear(), pts: mv, pct: mv / d.C[i] * 100, atr: d.A[i] > 0 ? mv / d.A[i] : null, a: d.A[i], bars: j - i, best });
+  }
+  return out;
+}
+function cxRender(sym, d) {
+  const top = Math.min(100, Math.max(1, +$("cxTop").value || 20)), dir = +$("cxSide").value, against = Math.max(1, Math.round(+$("cxBars").value || 2));
+  const qty = Math.max(1, Math.round(+$("cxQty").value || 1)), pv = PX_PV[sym];
+  const moves = cxMoves(d, dir, against), side = dir > 0 ? "long" : "short";
+  $("cxTitle").textContent = `${sym}: moves after ${side} MACD crosses, by year · top ${top} % · end after ${against} bar${against > 1 ? "s" : ""} against`;
+  const tb = $("cxTable"); tb.replaceChildren();
+  const h1 = el("tr"); h1.append(el("th"), el("th", { class: "grp first", colspan: 3 }, "All crosses"), el("th", { class: "grp first", colspan: pv ? 12 : 8 }, `Top ${top} % of crosses`));
+  const h2 = el("tr");
+  const heads = [["Year", ""], ["Crosses", "num first"], ["Avg move (pts)", "num"], ["Right way", "num"], ["Crosses", "num first"], ["Avg move (pts)", "num"]];
+  if (pv) heads.push(["$ per contract", "num"], [`$ for ${qty}`, "num"]);
+  heads.push([`Cut-off: top ${top} % moved at least (pts)`, "num"]);
+  if (pv) heads.push(["Cut-off $ per contract", "num"], [`Cut-off $ for ${qty}`, "num"]);
+  heads.push(["% of price", "num"], ["In ATR", "num"], ["Bars held", "num"], ["Best open (pts)", "num"], ["Best open (ATR)", "num"]);
+  // bottom X %: the worst crosses of the year, and how the two ends compare
+  h1.append(el("th", { class: "grp first", colspan: pv ? 7 : 5 }, `Bottom ${top} % of crosses`), el("th", { class: "grp first", colspan: 3 }, `Top ${top} % vs bottom ${top} %`));
+  heads.push(["Crosses", "num first"], ["Avg move (pts)", "num"]);
+  if (pv) heads.push(["$ per contract", "num"], [`$ for ${qty}`, "num"]);
+  heads.push([`Cut-off: bottom ${top} % moved at most (pts)`, "num"], ["In ATR", "num"], ["Bars held", "num"]);
+  heads.push(["Avg size, top ÷ bottom", "num first"], [pv ? `Top + bottom together, $ for ${qty}` : "Top + bottom together (pts)", "num"],
+             [pv ? `Middle ${Math.max(0, 100 - 2 * top)} % together, $ for ${qty}` : `Middle ${Math.max(0, 100 - 2 * top)} % together (pts)`, "num"]);
+  for (const [t, c] of heads) h2.append(el("th", { class: c }, t));
+  tb.append(el("thead")); tb.tHead.append(h1, h2);
+  tb.classList.add("cond");
+  const body = el("tbody"); tb.append(body);
+  const mean = (a, f) => { const v = a.map(f).filter(x => x != null && isFinite(x)); return v.length ? v.reduce((p, q) => p + q, 0) / v.length : null; };
+  const f2 = v => v == null ? "—" : v.toFixed(d.dec > 2 ? d.dec : 2);
+  const usd = v => v == null ? "—" : (v < 0 ? "−$" : "$") + Math.abs(Math.round(v)).toLocaleString("en-US");
+  const years = [...new Set(moves.map(m => m.y))].sort();
+  const rowFor = (label, list, bold) => {
+    const sorted = [...list].sort((p, q) => q.pts - p.pts), k = Math.max(1, Math.round(sorted.length * top / 100)), best = sorted.slice(0, k);
+    const tr = el("tr"); if (bold) tr.style.fontWeight = "600";
+    const cell = (t, c) => tr.append(el("td", { class: c }, t));
+    const avgAll = mean(list, m => m.pts), avgTop = mean(best, m => m.pts);
+    cell(label, ""); cell(String(list.length), "num first");
+    const a = el("td", { class: "num " + (avgAll >= 0 ? "ins-pos" : "ins-neg") }, f2(avgAll)); tr.append(a);
+    cell((list.filter(m => m.pts > 0).length / list.length * 100).toFixed(0) + " %", "num");
+    cell(String(best.length), "num first"); cell(f2(avgTop), "num");
+    if (pv) { cell(usd(avgTop * pv), "num"); cell(usd(avgTop * pv * qty), "num"); }
+    const cut = best[best.length - 1].pts;
+    cell(f2(cut), "num");
+    if (pv) { cell(usd(cut * pv), "num"); cell(usd(cut * pv * qty), "num"); }
+    cell(mean(best, m => m.pct).toFixed(2) + " %", "num");
+    cell(f2(mean(best, m => m.atr)), "num"); cell(mean(best, m => m.bars).toFixed(1), "num");
+    cell(f2(mean(best, m => m.best)), "num"); cell(f2(mean(best, m => m.a > 0 ? m.best / m.a : null)), "num");
+    // bottom group: the k worst (when top + bottom would overlap, they share crosses)
+    const worst = sorted.slice(-k), avgBot = mean(worst, m => m.pts);
+    const signed = (t, v, c) => tr.append(el("td", { class: c + (v == null ? "" : v >= 0 ? " ins-pos" : " ins-neg") }, t));
+    cell(String(worst.length), "num first"); signed(f2(avgBot), avgBot, "num");
+    if (pv) { signed(usd(avgBot * pv), avgBot, "num"); signed(usd(avgBot * pv * qty), avgBot, "num"); }
+    cell(f2(worst[0].pts), "num"); cell(f2(mean(worst, m => m.atr)), "num"); cell(mean(worst, m => m.bars).toFixed(1), "num");
+    // relation: how much bigger the best moves are than the worst, and what the two ends and the middle add up to
+    const sum = a => a.reduce((p, m) => p + m.pts, 0);
+    const ends = sum(best) + sum(worst), middle = sorted.length > 2 * k ? sum(sorted.slice(k, sorted.length - k)) : 0;
+    cell(avgBot < 0 ? (avgTop / -avgBot).toFixed(2) : "—", "num first");
+    signed(pv ? usd(ends * pv * qty) : f2(ends), ends, "num");
+    signed(pv ? usd(middle * pv * qty) : f2(middle), middle, "num");
+    body.append(tr);
+  };
+  for (const y of years) rowFor(String(y), moves.filter(m => m.y === y));
+  if (years.length > 1) rowFor("All years", moves, true);
+  if (!pv) tb.append(el("caption", { style: "caption-side:bottom; text-align:left; color:var(--ink-2); font-size:12px; padding-top:6px" }, `No point value known for ${sym}: dollars left out.`));
+}
+
+function pxAutoY() { const S = PX.state; if (!S) return; S.yAuto = true; pxDraw(); }
+
 // ---- tabs and wiring -------------------------------------------------------------------------
-const TABS = ["overview", "excursion", "replay", "paths", "conditions", "runs", "montecarlo", "trades", "instruments"];
+const TABS = ["overview", "excursion", "replay", "paths", "conditions", "runs", "montecarlo", "trades", "instruments", "prices"];
 let activeTab = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
 function setTab(name) {
   activeTab = name;
   history.replaceState(null, "", "#" + name);
   for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
   for (const t of TABS) $("tab-" + t).hidden = t !== name;
-  document.querySelector(".filters").hidden = name === "instruments";   // run and filters do not apply there
+  document.querySelector(".filters").hidden = name === "instruments" || name === "prices";   // run and filters do not apply there
   render();
 }
 function fillSelects() {
@@ -2229,9 +2727,29 @@ function render() {   // only the visible tab is drawn (charts need its width)
   else if (activeTab === "montecarlo") renderMonteCarlo(run);
   else if (activeTab === "trades") renderTrades(f);
   else if (activeTab === "instruments") renderInstruments();
+  else if (activeTab === "prices") renderPrices();
 }
 $("generated").textContent = `${runs.length} runs · updated ${DATA.generated} · ${runs[runs.length - 1].instrument}`;
 fillSelects();
+insFillSelects();
+$("insForm").addEventListener("submit", e => e.preventDefault());
+pxFillControls();
+$("pxForm").addEventListener("submit", e => { e.preventDefault(); renderPrices(); });
+$("pxSym").addEventListener("change", () => { pxKeepRange(); renderPrices(); });
+$("pxTrades").addEventListener("change", renderPrices);
+$("pxPrev").addEventListener("click", () => pxShift(-1));
+$("pxNext").addEventListener("click", () => pxShift(1));
+$("pxAutoY").addEventListener("click", pxAutoY);
+$("cxForm").addEventListener("submit", e => { e.preventDefault(); const s = $("pxSym").value; if (PX.cache[s]) cxRender(s, PX.cache[s]); });
+for (const id of ["cxSide"]) $(id).addEventListener("change", () => { const s = $("pxSym").value; if (PX.cache[s]) cxRender(s, PX.cache[s]); });
+const pxc = $("pxCanvas");
+pxc.addEventListener("pointermove", pxMove);
+pxc.addEventListener("pointerdown", pxDown);
+pxc.addEventListener("pointerup", pxUp);
+pxc.addEventListener("pointercancel", pxUp);
+pxc.addEventListener("wheel", pxWheel, { passive: false });
+pxc.addEventListener("dblclick", ev => { const S = PX.state; if (S && ev.clientX - pxc.getBoundingClientRect().left > S.right) pxAutoY(); });
+pxc.addEventListener("pointerleave", () => { if (PX.drag) return; hideTip(); if (PX.hover !== -1) { PX.hover = -1; pxDraw(); } });
 for (const type of [...new Set(runs.flatMap(r => r.trades.map(t => t[C.type])))].sort())
   $("typeSel").append(el("option", {}, type));
 for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));

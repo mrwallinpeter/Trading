@@ -7,6 +7,7 @@ import os
 SYM = os.environ.get('SYM', 'MES')
 TICK = {'MGC': 0.1, 'MYM': 1.0}.get(SYM, 0.25)
 PV = {'MES': 5.0, 'MNQ': 2.0, 'MGC': 10.0, 'MYM': 0.5}[SYM]
+CHART = int(os.environ.get('CHART', '15'))   # chart bar minutes of the 15m strategy (e.g. CHART=60)
 HTF_SAME = True    # NT: a 60m/240m bar closing with the chart bar is already processed
 COMM = 1.30          # per contract round trip (applied in stats only)
 
@@ -87,7 +88,7 @@ class Market:
         self.v1 = d.Volume.values.astype(float)
         sess = d.sess.values.astype('datetime64[ns]').astype(np.int64)
         self.last_in_sess = np.append(sess[1:] != sess[:-1], True)
-        b15 = bars(d, 15); b60 = bars(d, 60); b240 = bars(d, 240)
+        b15 = bars(d, CHART); b60 = bars(d, 60); b240 = bars(d, 240)   # b15 = the chart bars
         self.b15 = b15
         T = b15.index.values.astype('datetime64[ns]').astype(np.int64)
         self.T = T
@@ -128,6 +129,12 @@ class Market:
         idx = np.arange(n)
         self.s15 = self.sma15.copy()     # NT: the 15m series bar closing with the chart bar is already in
         cb1 = idx
+        if CHART != 15:                  # chart is not 15m: the strategy's own 15m series SMA
+            m15 = bars(d, 15)
+            T15 = m15.index.values.astype('datetime64[ns]').astype(np.int64)
+            i15 = np.searchsorted(T15, T, side) - 1
+            self.s15 = g(sma_nt(m15.Close.values, 20), i15)
+            cb1 = i15
         self.sma_ok = (cb1 >= 19) & (i60 >= 19)
         self.stacked = (cb1 >= 20) & (i60 >= 20) & (i240 >= 20) & (self.s15 > self.s1h) & (self.s1h > self.s4h)
         self.stacked_dn = (cb1 >= 20) & (i60 >= 20) & (i240 >= 20) & (self.s15 < self.s1h) & (self.s1h < self.s4h)

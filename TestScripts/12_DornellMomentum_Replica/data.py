@@ -13,12 +13,19 @@ B = r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MES_1M_202410_202610.csv'
 OFFSET = 67.75   # old file is 67.75 pts below the DEC26 file
 
 
+def source_files():
+    """The 1m CSV(s) of SYM; a symbol not listed in FILES reads <SYM>_1MIN.csv (same format as MGC)."""
+    if SYM == 'MES':
+        return [A, B]
+    return [FILES.get(SYM, r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\%s_1MIN.csv' % SYM)]
+
+
 def load():
     if os.path.exists(CACHE):
         with open(CACHE, 'rb') as f:
             return pickle.load(f)
     if SYM != 'MES':
-        df = pd.read_csv(FILES[SYM], parse_dates=['DateTime'], index_col='DateTime')
+        df = pd.read_csv(source_files()[0], parse_dates=['DateTime'], index_col='DateTime')
         df.columns = [c.capitalize() for c in df.columns]
         return _sessions(df[['Open', 'High', 'Low', 'Close', 'Volume']])
     a = pd.read_csv(A, parse_dates=['DateTime'], index_col='DateTime')
