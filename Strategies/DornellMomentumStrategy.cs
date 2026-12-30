@@ -134,7 +134,7 @@ namespace NinjaTrader.NinjaScript.Strategies
     //                   the market conditions when the entry was decided;
     //   TradePaths.csv  one row per 1m bar while in a trade (open P&L, excursions);
     //   Parameters.csv  the settings used.
-    // Dropbox/Trading/NinjaTrader/Testscripts/Dornell_Trade_Paths.py plots the paths; with
+    // TestScripts/13_Research_Dashboard/Dornell_Trade_Paths.py (in this repo) plots the paths; with
     // "Make trade-path chart when done" on, the strategy runs it on its own export when the
     // backtest ends (State.Terminated), which also rebuilds the dashboard.
     // When the exit of one level may hand the trade over to the next higher timeframe.
@@ -301,7 +301,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ExportFolder = string.Empty;
                 RunPythonChart = true;
                 PythonExe = @"C:\Users\mrwal\AppData\Local\Python\bin\python.exe";
-                PythonScript = @"C:\Users\mrwal\Dropbox\Trading\NinjaTrader\Testscripts\Dornell_Trade_Paths.py";
+                PythonScript = @"C:\Users\mrwal\OneDrive\GitHub\Trading\TestScripts\13_Research_Dashboard\Dornell_Trade_Paths.py";
                 PythonArgs = "--max-minutes 180";
                 SlopeBars = 5;
 

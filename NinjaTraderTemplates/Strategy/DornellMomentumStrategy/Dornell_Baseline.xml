@@ -220,7 +220,7 @@
       <ExportFolder>C:\Users\mrwal\Dropbox\Trading\NinjaTrader\ResearchStatistics</ExportFolder>
       <RunPythonChart>true</RunPythonChart>
       <PythonExe>C:\Users\mrwal\AppData\Local\Python\bin\python.exe</PythonExe>
-      <PythonScript>C:\Users\mrwal\Dropbox\Trading\NinjaTrader\Testscripts\Dornell_Trade_Paths.py</PythonScript>
+      <PythonScript>C:\Users\mrwal\OneDrive\GitHub\Trading\TestScripts\13_Research_Dashboard\Dornell_Trade_Paths.py</PythonScript>
       <PythonArgs>--max-minutes 180</PythonArgs>
       <SlopeBars>5</SlopeBars>
       <OptTarget>NetProfit</OptTarget>
