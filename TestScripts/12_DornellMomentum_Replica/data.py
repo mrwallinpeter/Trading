@@ -3,7 +3,7 @@ import os, pickle
 import numpy as np, pandas as pd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SYM = os.environ.get('SYM', 'MES')          # MES (default), MNQ, MGC
+SYM = os.environ.get('SYM', 'MES')          # MES (default), MNQ, MGC, MYM, M2K, MCL
 CACHE = os.path.join(HERE, '%s1m.pkl' % SYM.lower())
 FILES = {'MNQ': r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MNQ_DEC26_1MIN.csv',
          'MGC': r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\MGC_1MIN.csv',
@@ -25,8 +25,9 @@ def load():
         with open(CACHE, 'rb') as f:
             return pickle.load(f)
     if SYM != 'MES':
-        df = pd.read_csv(source_files()[0], parse_dates=['DateTime'], index_col='DateTime')
+        df = pd.read_csv(source_files()[0], encoding='utf-8-sig')   # DateTime or datetime (newer exports)
         df.columns = [c.capitalize() for c in df.columns]
+        df = df.set_index(pd.to_datetime(df.pop('Datetime')))
         return _sessions(df[['Open', 'High', 'Low', 'Close', 'Volume']])
     a = pd.read_csv(A, parse_dates=['DateTime'], index_col='DateTime')
     a.columns = [c.capitalize() for c in a.columns]

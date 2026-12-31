@@ -5,8 +5,8 @@ from data import load, bars
 
 import os
 SYM = os.environ.get('SYM', 'MES')
-TICK = {'MGC': 0.1, 'MYM': 1.0}.get(SYM, 0.25)
-PV = {'MES': 5.0, 'MNQ': 2.0, 'MGC': 10.0, 'MYM': 0.5}[SYM]
+TICK = {'MGC': 0.1, 'MYM': 1.0, 'M2K': 0.1, 'MCL': 0.01}.get(SYM, 0.25)
+PV = {'MES': 5.0, 'MNQ': 2.0, 'MGC': 10.0, 'MYM': 0.5, 'M2K': 5.0, 'MCL': 100.0}[SYM]
 CHART = int(os.environ.get('CHART', '15'))   # chart bar minutes of the 15m strategy (e.g. CHART=60)
 HTF_SAME = True    # NT: a 60m/240m bar closing with the chart bar is already processed
 COMM = 1.30          # per contract round trip (applied in stats only)
