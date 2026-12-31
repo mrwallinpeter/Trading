@@ -54,7 +54,7 @@ FIRST RESULT, MES vs MGC (2026-12-30, 2021-12 .. 2026-12)
 
 ladder.py - parameter ladder (2026-12-30)
 -----------------------------------------
-    python ladder.py MES MGC      runs everything (~2 min), writes ladder_<SYM>.csv and ladder.json to OUT_DIR
+    python ladder.py MES MGC M2K  runs everything (~3 min; these three are the default), writes ladder_<SYM>.csv and ladder.json to OUT_DIR
     python ladder.py --page       ladder.json -> ladder_rows.json / ladder_years.json for the summary page
 
 Starts the 15m replica with every rule off ("bare": market entry on each long momentum start, any hour,
@@ -75,6 +75,17 @@ Since 2026-12-30 each instrument's ladder baseline is the settings of its newest
 ResearchStatistics (Parameters.csv), so rerun the ladder after a backtest with new settings: double-click
 Update_ladder.bat (desktop shortcut "Update MES vs MGC ladder"). Settings the replica cannot reproduce are
 printed and shown on the dashboard. The results above were made with the built-in baseline (13-21 on both).
+
+2026-12-31 changes:
+  - Rules: MACD area (off = enter on the zero-cross bar: AreaStart 0, EndHist 0), entry hours, no-entry
+    window, SMA trend, NATR(8), regime NATR(920), dollar floor ATR(14) x point value, max SMA distance,
+    pullback, hand-over, partials, stop. The volatility rule was split in three; the slope exit is gone
+    (removed from the strategy).
+  - Runs without trades are skipped. An instrument with no run of its own (M2K) uses the latest MES run's
+    settings. The dashboard ladder has its own two instrument pickers.
+  Results (latest runs): the MACD area is the most important rule: without it MES PF 1.84 -> 1.05, MGC
+  1.90 -> 0.90. On MGC the regime filter adds nothing once the dollar floor is on (1.90 vs 1.88 without).
+  M2K loses with every rule set (PF 0.85).
 
 hours_wf.py - which entry hours? (2026-12-30)
     python hours_wf.py MES MGC    session blocks chosen on 2022-2024, checked on 2025-2026

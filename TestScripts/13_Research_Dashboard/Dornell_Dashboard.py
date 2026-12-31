@@ -605,8 +605,9 @@ svg text.ref { font-size: 10px; }
       </div>
       <div class="card span-12">
         <h2>Parameter ladder <span class="sub">(your latest runs' settings, backtested in the Python replica)</span></h2>
+        <div class="controls"><label>Ladder instrument 1 <select id="ladA"></select></label> <label>Instrument 2 <select id="ladB"></select></label></div>
         <p class="explain" id="ladLede"></p>
-        <p class="explain">Each rule needs its own backtest, so these come from the Python replica of the 15m strategy (long only, after $1.30 commission), over the whole data period. Each instrument's rules and values are taken from its latest NinjaTrader run when the ladder is rerun. They change only when you rerun the ladder: double-click "Update MES vs MGC ladder" on the desktop (or run <code>python ladder.py MES MGC</code> in TestScripts/14_Instrument_Profile). It takes about 2 minutes, rebuilds this dashboard and opens it here.</p>
+        <p class="explain">Each rule needs its own backtest, so these come from the Python replica of the 15m strategy (long only, after $1.30 commission), over the whole data period. Each instrument's rules and values are taken from its latest NinjaTrader run when the ladder is rerun; an instrument with no run of its own (M2K) uses the latest MES run's settings. They change only when you rerun the ladder: double-click "Update MES vs MGC ladder" on the desktop (or run <code>python ladder.py MES MGC M2K</code> in TestScripts/14_Instrument_Profile). It takes about 3 minutes, rebuilds this dashboard and opens it here.</p>
         <p class="empty" id="ladEmpty" hidden>No ladder results yet: run <code>python ladder.py MES MGC</code> in TestScripts/14_Instrument_Profile.</p>
       </div>
       <div class="card span-6 lad-part">
@@ -2190,11 +2191,11 @@ function renderInstruments() {
 
 // ---- parameter ladder (Python replica, ladder.json from TestScripts/14 ladder.py) ---------------
 // general names; each instrument's own values (from its latest run) are in the tooltips and the text above
-const LAD_STEP = { bare: "Bare (all off)", hours: "+ Entry hours", noentry: "+ No-entry window", sma: "+ SMA trend filter",
-  natr: "+ NATR filter", ext: "+ Max SMA distance", pullback: "+ Pullback entry", slope: "+ Slope exit",
+const LAD_STEP = { bare: "Bare (all off)", area: "+ MACD area", hours: "+ Entry hours", noentry: "+ No-entry window", sma: "+ SMA trend filter",
+  natr: "+ NATR(8) filter", regime: "+ Regime NATR", dollars: "+ Dollar floor", ext: "+ Max SMA distance", pullback: "+ Pullback entry",
   handover: "+ Hand-over 1h/4h", partials: "+ Partial sales", stop: "+ Stop loss" };
-const LAD_RULE = { hours: "Entry hours", noentry: "No-entry window", sma: "SMA trend filter", natr: "NATR filter",
-  ext: "Max SMA distance", pullback: "Pullback entry", slope: "Slope exit", handover: "Hand-over 1h/4h",
+const LAD_RULE = { area: "MACD area", hours: "Entry hours", noentry: "No-entry window", sma: "SMA trend filter", natr: "NATR(8) filter", regime: "Regime NATR", dollars: "Dollar floor",
+  ext: "Max SMA distance", pullback: "Pullback entry", handover: "Hand-over 1h/4h",
   partials: "Partial sales", stop: "Stop loss" };
 const ladLabel = (sym, key) => ((DATA.ladder.source || {})[sym] || {}).labels?.[key] || LAD_RULE[key] || key;
 const ladValue = (sym, key) => ((DATA.ladder.source || {})[sym] || {}).values?.[key];
@@ -2221,23 +2222,41 @@ const ladRow = (sym, view, key) => ladRows(sym, view).find(r => r.key === key) |
 const ladBase = sym => ladRow(sym, "ladder", "stop");
 const ladDelta = (sym, key) => { const a = ladBase(sym), b = ladRow(sym, "without", key); return a && b && a.pf != null && b.pf != null ? a.pf - b.pf : null; };
 
+function ladPick(L) {   // the two ladder pickers: default MES and MGC, remembered in the browser
+  const all = Object.keys(L.results), A = $("ladA"), B = $("ladB");
+  if (!A.options.length) {
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem("dornellLadder") || "[]"); } catch (e) { }
+    const def = ["MES", "MGC"].filter(s => all.includes(s)).concat(all).filter((s, i, a) => a.indexOf(s) === i);
+    [A, B].forEach((sel, i) => {
+      for (const s of all) sel.append(el("option", { value: s }, s));
+      sel.value = all.includes(saved[i]) ? saved[i] : (def[i] || all[0]);
+      sel.addEventListener("change", () => {
+        try { localStorage.setItem("dornellLadder", JSON.stringify([A.value, B.value])); } catch (e) { }
+        renderLadder();
+      });
+    });
+  }
+  return A.value === B.value ? [A.value] : [A.value, B.value];
+}
 function renderLadder() {
   const L = DATA.ladder;
   $("ladEmpty").hidden = !!L;
   for (const c of document.querySelectorAll(".lad-part")) c.hidden = !L;
   if (!L) { $("ladLede").textContent = ""; return; }
-  const syms = Object.keys(L.results).slice(0, 2);
+  const syms = ladPick(L);
   const ba = ladBase(syms[0]), bb = ladBase(syms[1]);
   const src = L.source || {};
   const runTime = name => name ? `${name.slice(0, 4)}-${name.slice(4, 6)}-${name.slice(6, 8)} ${name.slice(9, 11)}:${name.slice(11, 13)}` : null;
   const from = syms.map(s => {
     const x = src[s] || {};
-    const what = x.run ? `${s} uses the settings of its run of ${runTime(x.run)}` : `${s} uses the built-in baseline (no run found)`;
+    const what = x.borrowed ? `${s} has no run of its own and uses the settings of the MES run of ${runTime(x.run)}`
+      : x.run ? `${s} uses the settings of its run of ${runTime(x.run)}` : `${s} uses the built-in baseline (no run found)`;
     const vals = x.labels ? ` (${["hours", "stop"].map(k => x.labels[k]).filter(Boolean).join(", ")})` : "";
     const miss = x.notes && x.notes.length ? `; not reproduced: ${x.notes.join(", ")}` : "";
     return what + vals + miss;
   }).join(". ");
-  $("ladLede").textContent = `Replica backtest ${L.start} to ${L.end}, made ${L.made}. ${from}. With all its rules on, ${syms[0]} ends at PF ${insNum(ba && ba.pf)} (${insMoney(ba && ba.net)}) and ${syms[1]} at PF ${insNum(bb && bb.pf)} (${insMoney(bb && bb.net)}).`;
+  $("ladLede").textContent = `Replica backtest ${L.start} to ${L.end}, made ${L.made}. ${from}. With all its rules on, ${syms[0]} ends at PF ${insNum(ba && ba.pf)} (${insMoney(ba && ba.net)}) ${syms[1] ? ` and ${syms[1]} at PF ${insNum(bb && bb.pf)} (${insMoney(bb && bb.net)})` : ""}.`;
   legendInto($("ladLegend1"), syms.map((s, i) => ({ name: s, color: INS_COLORS[i] })));
   legendInto($("ladLegend2"), syms.map((s, i) => ({ name: s, color: INS_COLORS[i] })));
   ladStepChart($("ladChart"), syms);

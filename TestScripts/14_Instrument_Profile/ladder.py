@@ -30,7 +30,8 @@ START, END = '2021-12-10', '2026-12-31'
 
 # Built-in baseline (Dornell_Baseline + max distance 2.0), in NinjaTrader's names; also fills settings an
 # older export lacks. The MACD slope exit was removed from the strategy 2026-12-31, so a newer export has
-# no EnableSlopeExit: it counts as off (older exports still carry their own value).
+# no EnableSlopeExit. The ladder has no slope rule any more (slope stays off via BARE); an older export
+# with it on is reported as not reproduced.
 DEFAULT_PARAMS = {
     'EntryFrom': '1300', 'EntryTo': '2100', 'NoEntryFrom': '1000', 'NoEntryTo': '1030',
     'AreaSMA1h': 'True', 'AreaSMA1hRising': 'True', 'MinNATR': '0.1', 'MaxNATR': '0', 'MinRegimeNATR': '0', 'MinATRDollars': '0', 'SMA1hMinSlopeATR': '0', 'SMA1hMaxDistATR': '2',
@@ -44,22 +45,22 @@ DEFAULT_PARAMS = {
 # What the replica is built with; a run with another value is reported as not reproduced.
 FIXED = {
     'MACDFast': '5', 'MACDSlow': '36', 'MACDSmooth': '5', 'AreaATRPeriod': '920', 'EnableShorts': 'False',
-    'AreaEntryMinArea': '0', 'ATRFilterPeriod': '8', 'MinNATR2': '0', 'MaxNATR2': '0',
+    'AreaEntryMinArea': '0', 'EnableSlopeExit': 'False', 'ATRFilterPeriod': '8', 'MinNATR2': '0', 'MaxNATR2': '0',
     'EntryVwap': 'False', 'EnableHistExit': 'True', 'HandoverCondition': 'HistogramAbovePeak',
     'HandoverSMAStacked': 'True', 'HandoverStopATRPeriod': '8', 'HandoverStopTrailing': 'True',
     'HandoverStopNeverWiden': 'True', 'AddOnHandover': 'False', 'PastSizeOn': 'False',
     'SMA15mPeriod': '20', 'SMA1hPeriod': '20', 'SMA4hPeriod': '20', 'SMA1hSlopeBars': '1',
 }
 
-# Every rule off. The histogram exit and the session close stay: they end the trade.
-BARE = dict(entry_from=0, entry_to=2400, noentry=None, sma=False, sma_rising=False, min_1hslope=0, min_natr=0, max_natr=0, min_regime=0, min_atr_usd=0, max_ext=None,
+# Every rule off (the MACD area off = enter on the zero-cross bar). The histogram exit and the session close stay: they end the trade.
+BARE = dict(area_start=0.0, endhist=0.0, entry_from=0, entry_to=2400, noentry=None, sma=False, sma_rising=False, min_1hslope=0, min_natr=0, max_natr=0, min_regime=0, min_atr_usd=0, max_ext=None,
             pullback=0, pb_bars=2, slope=None, slopebars=3, peak=1e9, lvl_pct=(60, 80), lvl_k=(1.5, 2.0),
             q=(0, 0), p1=0.1, p2=0.25, xa_p1=1.0, xa_p2=2.5, stop=100.0, xa_stop=0.0)
 # The rules in ladder order (entry filters, entry type, exits) and the replica settings each one sets.
 RULE_KEYS = [
-    ('hours', ['entry_from', 'entry_to']), ('noentry', ['noentry']), ('sma', ['sma', 'sma_rising', 'min_1hslope']),
-    ('natr', ['min_natr', 'max_natr', 'min_regime', 'min_atr_usd']), ('ext', ['max_ext']), ('pullback', ['pullback', 'pb_bars']),
-    ('slope', ['slope', 'slopebars']), ('handover', ['peak', 'lvl_pct', 'lvl_k']),
+    ('area', ['area_start', 'endhist']), ('hours', ['entry_from', 'entry_to']), ('noentry', ['noentry']), ('sma', ['sma', 'sma_rising', 'min_1hslope']),
+    ('natr', ['min_natr', 'max_natr']), ('regime', ['min_regime']), ('dollars', ['min_atr_usd']), ('ext', ['max_ext']), ('pullback', ['pullback', 'pb_bars']),
+    ('handover', ['peak', 'lvl_pct', 'lvl_k']),
     ('partials', ['q', 'p1', 'p2', 'xa_p1', 'xa_p2']), ('stop', ['stop', 'xa_stop']),
 ]
 
@@ -85,8 +86,12 @@ def latest_run(sym):
         return found
     for name in sorted(os.listdir(RESEARCH_DIR)):
         pf = os.path.join(RESEARCH_DIR, name, 'Parameters.csv')
-        if not os.path.isfile(pf) or not os.path.isfile(os.path.join(RESEARCH_DIR, name, 'Trades.csv')):
+        tf = os.path.join(RESEARCH_DIR, name, 'Trades.csv')
+        if not os.path.isfile(pf) or not os.path.isfile(tf):
             continue
+        with open(tf, encoding='utf-8-sig') as f:   # a run without trades says nothing about the settings: skip it
+            if sum(1 for _ in zip(range(2), f)) < 2:
+                continue
         try:
             with open(pf, newline='', encoding='utf-8-sig') as f:
                 params = {r['parameter']: r['value'] for r in csv.DictReader(f)}
@@ -112,9 +117,11 @@ def baseline(params):
     part = lambda pct: int(np.ceil(contracts * pct / 100 - 0.5))          # NinjaTrader's rounding
     q1 = part(f('Partial1Percent')); q2 = min(part(f('Partial2Percent')), contracts - q1)
     atr_mode = p.get('ExitUnit', 'PercentOfPrice') == 'ATR'
-    base = dict(contracts=contracts, histexit=f('HistExitPct'), atr_mode=atr_mode,
-                area_start=f('AreaStart'), endhist=f('EndHist'))
+    base = dict(contracts=contracts, histexit=f('HistExitPct'), atr_mode=atr_mode)
     rules, labels = {}, {}
+
+    rules['area'] = dict(area_start=f('AreaStart'), endhist=f('EndHist'))
+    labels['area'] = 'MACD area: start at area %g, end at %g %% of peak bar' % (f('AreaStart'), f('EndHist'))
 
     rules['hours'] = dict(entry_from=int(f('EntryFrom')), entry_to=int(f('EntryTo')))
     labels['hours'] = 'Entry hours %s-%s Stockholm' % (hhmm(f('EntryFrom')), hhmm(f('EntryTo')))
@@ -125,16 +132,16 @@ def baseline(params):
     labels['sma'] = ('Trend filter: 15m SMA > 1h SMA' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'Trend filter (off)'
     if f('SMA1hMinSlopeATR') > 0:
         labels['sma'] += ', 1h slope >= %g ATR' % f('SMA1hMinSlopeATR')
-    rules['natr'] = dict(min_natr=f('MinNATR'), max_natr=f('MaxNATR'), min_regime=f('MinRegimeNATR'), min_atr_usd=f('MinATRDollars'))
-    labels['natr'] = 'Volatility: NATR(8) ' + natr_range(f('MinNATR'), f('MaxNATR')) + (
-        ', regime NATR(920) >= %g' % f('MinRegimeNATR') if f('MinRegimeNATR') > 0 else '') + (
-        ', ATR(14) >= $%g' % f('MinATRDollars') if f('MinATRDollars') > 0 else '')
+    rules['natr'] = dict(min_natr=f('MinNATR'), max_natr=f('MaxNATR'))
+    labels['natr'] = 'Volatility: NATR(8) ' + natr_range(f('MinNATR'), f('MaxNATR'))
+    rules['regime'] = dict(min_regime=f('MinRegimeNATR'))
+    labels['regime'] = 'Regime: NATR(920) >= %g %%' % f('MinRegimeNATR') if f('MinRegimeNATR') > 0 else 'Regime NATR (off)'
+    rules['dollars'] = dict(min_atr_usd=f('MinATRDollars'))
+    labels['dollars'] = 'Dollar floor: ATR(14) >= $%g per contract' % f('MinATRDollars') if f('MinATRDollars') > 0 else 'Dollar floor (off)'
     rules['ext'] = dict(max_ext=f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else None)
     labels['ext'] = 'Max 15m-1h SMA distance %g ATR' % f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else 'Max SMA distance (off)'
     rules['pullback'] = dict(pullback=f('EntryPullbackATR'), pb_bars=int(f('EntryPullbackBars')))
     labels['pullback'] = 'Pullback entry %g ATR' % f('EntryPullbackATR') if f('EntryPullbackATR') > 0 else 'Pullback entry (off: market)'
-    rules['slope'] = dict(slope=f('SlopeExitValue') if b('EnableSlopeExit') else None, slopebars=int(f('SlopeExitBars')))
-    labels['slope'] = 'MACD slope exit (%g over %d bars)' % (f('SlopeExitValue'), int(f('SlopeExitBars'))) if b('EnableSlopeExit') else 'Slope exit (off)'
     rules['handover'] = dict(peak=f('HandoverPeakPct') if b('Htf1hOn') else 1e9,
                              lvl_pct=(f('Htf1hHistExitPct'), f('Htf4hHistExitPct')), lvl_k=(f('Htf1hStopATR'), f('Htf4hStopATR')))
     labels['handover'] = 'Hand over to 1h / 4h' if b('Htf1hOn') else 'Hand-over (off)'
@@ -167,14 +174,16 @@ def short_values(params):
     atr = p.get('ExitUnit', 'PercentOfPrice') == 'ATR'
     ne = (int(f('NoEntryFrom')), int(f('NoEntryTo')))
     return {
+        'area': 'start %g, end %g %%' % (f('AreaStart'), f('EndHist')),
         'hours': '%s-%s' % (hhmm(f('EntryFrom')), hhmm(f('EntryTo'))),
         'noentry': '%s-%s NY' % (hhmm(ne[0]), hhmm(ne[1])) if ne[0] != ne[1] else 'off',
         'sma': (('15m>1h' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'off')
                + (', slope >= %g' % f('SMA1hMinSlopeATR') if f('SMA1hMinSlopeATR') > 0 else ''),
-        'natr': natr_range(f('MinNATR'), f('MaxNATR')) + (', regime >= %g' % f('MinRegimeNATR') if f('MinRegimeNATR') > 0 else '') + (', ATR >= $%g' % f('MinATRDollars') if f('MinATRDollars') > 0 else ''),
+        'natr': natr_range(f('MinNATR'), f('MaxNATR')),
+        'regime': '>= %g %%' % f('MinRegimeNATR') if f('MinRegimeNATR') > 0 else 'off',
+        'dollars': '>= $%g' % f('MinATRDollars') if f('MinATRDollars') > 0 else 'off',
         'ext': '%g ATR' % f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else 'off',
         'pullback': '%g ATR' % f('EntryPullbackATR') if f('EntryPullbackATR') > 0 else 'off',
-        'slope': '%g / %d bars' % (f('SlopeExitValue'), int(f('SlopeExitBars'))) if b('EnableSlopeExit') else 'off',
         'handover': ('on' if b('Htf4hOn') else '1h only') if b('Htf1hOn') else 'off',
         'partials': ('off' if q1 + q2 == 0 else
                      '%d+%d at %g/%g ATR' % (q1, q2, f('Partial1ATR'), f('Partial2ATR')) if atr else
@@ -204,8 +213,16 @@ def finalize(p):
 def one(sym, pk):
     os.environ['SYM'] = sym
     run_name, params = latest_run(sym)
+    borrowed = None
+    if not run_name and sym != 'MES':
+        # no NinjaTrader run of this instrument: use the latest MES run's settings, so it is compared like for like
+        borrowed, params = latest_run('MES')
+        params = {k: v for k, v in params.items() if k != 'Instrument'}
     base, rules, labels, notes = baseline(params)
-    if not run_name:
+    if borrowed:
+        print('  no NinjaTrader run of %s: settings of the MES run %s used' % (sym, borrowed), flush=True)
+        run_name = borrowed
+    elif not run_name:
         notes.append('no NinjaTrader run of %s found: built-in baseline used' % sym)
     print('%s baseline from %s' % (sym, run_name or 'built-in settings'), flush=True)
     for n in notes:
@@ -214,14 +231,20 @@ def one(sym, pk):
     os.chdir(REPLICA)
     import sim
     mk = sim.Market(START, END)
-    cands = sim.area_cands(mk, start=base['area_start'], endhist=base['endhist'])
+    cache = {}
+
+    def cands_for(p):   # the MACD area rule changes the entry candidates, so they are built per setting
+        k = (p['area_start'], p['endhist'])
+        if k not in cache:
+            cache[k] = sim.area_cands(mk, start=k[0], endhist=k[1])
+        return cache[k]
     A = mk.atr14
     bare = merged(BARE, base)
     full = merged(bare, *[rules[k] for k, _ in RULE_KEYS])
     off = lambda *keys: {k: BARE[k] for key in keys for k in dict(RULE_KEYS)[key]}
 
     def run(view, key, label, p):
-        tr = sim.run(mk, cands, finalize(p))
+        tr = sim.run(mk, cands_for(p), finalize(p))
         st = sim.stats(tr)
         row = dict(view=view, key=key, label=label, n=st['n'], net=st['net'], pf=st['pf'],
                    win=st.get('win', 0), dd=st['dd'], years=st.get('years', {}))
@@ -259,14 +282,14 @@ def one(sym, pk):
     atr = dict(atr_mode=True, xa_stop=4.0, xa_p1=1.0, xa_p2=2.5)
     for key, label, chg in [
         ('c_hours', 'Baseline, all hours', off('hours')),
-        ('c_hours_natr', 'Baseline, all hours, no NATR filter', off('hours', 'natr')),
+        ('c_hours_natr', 'Baseline, all hours, no volatility filters', off('hours', 'natr', 'regime', 'dollars')),
         ('c_hours_atr', 'Baseline, all hours, ATR exits', merged(off('hours'), atr)),
-        ('c_hours_natr_atr', 'Baseline, all hours, no NATR filter, ATR exits', merged(off('hours', 'natr'), atr)),
-        ('c_hours_natr_nopart', 'Baseline, all hours, no NATR filter, no partials', off('hours', 'natr', 'partials')),
+        ('c_hours_natr_atr', 'Baseline, all hours, no volatility filters, ATR exits', merged(off('hours', 'natr', 'regime', 'dollars'), atr)),
+        ('c_hours_natr_nopart', 'Baseline, all hours, no volatility filters, no partials', off('hours', 'natr', 'regime', 'dollars', 'partials')),
     ]:
         rows.append(run('combo', key, label, merged(full, chg)))
     with open(pk, 'wb') as f:
-        pickle.dump(dict(rows=rows, run=run_name, instrument=params.get('Instrument', ''),
+        pickle.dump(dict(rows=rows, run=run_name, borrowed=bool(borrowed), instrument=params.get('Instrument', '') or sym,
                          labels=labels, values=short_values(params), notes=notes), f)
 
 
@@ -280,7 +303,7 @@ def main(syms):
         with open(pk, 'rb') as f:
             out = pickle.load(f)
         res[s] = out['rows']
-        source[s] = {k: out.get(k) for k in ('run', 'instrument', 'labels', 'values', 'notes')}
+        source[s] = {k: out.get(k) for k in ('run', 'borrowed', 'instrument', 'labels', 'values', 'notes')}
         pd.DataFrame(res[s]).drop(columns='years').to_csv(os.path.join(OUT_DIR, 'ladder_%s.csv' % s), index=False)
     clean = lambda v: None if isinstance(v, float) and not np.isfinite(v) else v
     js = {s: [{k: clean(v) for k, v in r.items()} for r in rows] for s, rows in res.items()}
@@ -322,4 +345,4 @@ if __name__ == '__main__':
     elif len(sys.argv) > 1 and sys.argv[1] == '--one':
         one(sys.argv[2], sys.argv[3])
     else:
-        main(sys.argv[1:] or ['MES', 'MGC'])
+        main(sys.argv[1:] or ['MES', 'MGC', 'M2K'])
