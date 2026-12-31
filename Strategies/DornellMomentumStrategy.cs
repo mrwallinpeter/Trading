@@ -93,6 +93,16 @@ namespace NinjaTrader.NinjaScript.Strategies
     //     (0 = off). Filter 2 can look back: it checks ATRFilter2Windows windows, the first at the
     //     last closed chart bar and each next one ATRFilter2Interval bars further back (4 windows,
     //     interval 2 = 0, 2, 4 and 6 bars back). Every window must pass.
+    //   Volatility regime (MinRegimeNATR, 0 = off): no entry when ATR(AreaATRPeriod) / close x 100
+    //     of the chart bars is below MinRegimeNATR. With 920 15m bars it covers about the last 10
+    //     trading days, so it says whether the market is in an active period, while NATR filter 1
+    //     looks at the last hours. Research 2026-12-31 (NT trades 2021-26): MGC about 0.10-0.11,
+    //     MES about 0.085 (blocks the quietest ~20 %). Exported as regime_natr.
+    //   Dollar floor (MinATRDollars, 0 = off): no entry when ATR(14) of the chart bars x point value
+    //     (what a typical bar moves per contract, in $) is below MinATRDollars, so commission and
+    //     slippage cannot eat the edge of small moves. MGC 2021-26: $35-40 cut the quiet-year
+    //     drawdown from $11k to $3-8k with more profit; $50 blocks good 2025 trades. ATR(14) at the
+    //     entry fill is exported as atr_entry (points).
     //   A filtered entry is skipped for that momentum, not delayed.
     //   Chart labels ("Show rejected entries"): a rejected entry is labelled with the filter that
     //   stopped it. Each stretch between two zero crosses of a MACD whose entry is on (and whose
@@ -103,13 +113,10 @@ namespace NinjaTrader.NinjaScript.Strategies
     //                   trade's MACD, on the trade's side of zero, is at most HistExitPct % of its
     //                   largest bar since the real zero cross, or has crossed zero against the
     //                   trade (only after it has been on the trade's side during the trade);
-    //   MACD slope exit (EnableSlopeExit, off by default) at a chart-bar close, when the slope of
-    //                   the trade's MACD line, in the trade's direction, is below SlopeExitValue:
-    //                   (MACD now - MACD SlopeExitBars bars ago) / SlopeExitBars, in % of the area
-    //                   ATR (AreaATRPeriod), the unit of the area and histogram; 0 = the MACD line
-    //                   has stopped rising (long) / falling (short);
+    //   (A MACD slope exit was removed 2026-12-31: on MES 2021-26 it fired once in 460 trades,
+    //   because the histogram exit almost always comes first.)
     //   hand-over to higher timeframes (07b, off by default; meant for a 15m chart): when the
-    //                   histogram or slope exit of the trade's MACD is due, the trade is kept if
+    //                   histogram exit of the trade's MACD is due, the trade is kept if
     //                   the next enabled higher timeframe passes HandoverCondition (its histogram
     //                   still increasing, or above HandoverPeakPct % of its peak since the cross,
     //                   or its MACD line still rising; in the trade's direction, against one bar
@@ -218,7 +225,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private DateTime exportExitTime;
         private string exportExitName;
         // Market conditions when the entry was decided (known at that moment; exported per trade).
-        private double ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2;
+        private double ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2, ctxRegime;
         private bool ctxStack;
         private int ctxAgainst1h = -1, ctxAgainst4h = -1;
         // Higher-timeframe structure at entry, in ATR and signed so + = in the trade's favour.
@@ -272,7 +279,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 EnableLongs = EnableShorts = true;
                 EntryPullbackATR = 0; EntryPullbackBars = 2;
 
-                ATRFilterPeriod = 10; MinNATR = MaxNATR = 0;
+                ATRFilterPeriod = 10; MinNATR = MaxNATR = 0; MinRegimeNATR = 0; MinATRDollars = 0;
                 ATRFilter2Period = 4; MinNATR2 = MaxNATR2 = 0;
                 ATRFilter2Windows = 1; ATRFilter2Interval = 1;
                 AreaSMA1h = AreaSMA1hRising = false;
@@ -282,9 +289,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 AreaEntryMinArea = 0; EntryFrom = EntryTo = 0; NoEntryFrom = NoEntryTo = 0;
                 EnableHistExit = true;
                 HistExitPct = 0;
-                EnableSlopeExit = false;
-                SlopeExitValue = 0;
-                SlopeExitBars = 1;
                 Htf1hOn = Htf4hOn = false;
                 HandoverSMAStacked = true;
                 HandoverCondition = DornellHandover.HistogramRising;
@@ -352,8 +356,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 // Indicators keep only their last 256 values.
                 if ((ATRFilter2Windows - 1) * ATRFilter2Interval > 250)
                 { Print(Name + ": NATR filter 2 must not look back more than 250 bars. Strategy inactive."); valid = false; }
-                if (SlopeExitBars > 250)
-                { Print(Name + ": the MACD slope exit must not look back more than 250 chart bars. Strategy inactive."); valid = false; }
 
                 areaAtr = ATR(AreaATRPeriod);
                 natr1Atr = ATR(ATRFilterPeriod);
@@ -758,7 +760,32 @@ namespace NinjaTrader.NinjaScript.Strategies
         private string NATRRejection()
         {
             return NATRCheck(natr1Atr, ATRFilterPeriod, MinNATR, MaxNATR, 1, 1)
-                ?? NATRCheck(natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval);
+                ?? NATRCheck(natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval)
+                ?? RegimeCheck()
+                ?? DollarCheck();
+        }
+
+        // Dollar floor: ATR(14) of the chart bars x point value must be at least MinATRDollars.
+        private string DollarCheck()
+        {
+            if (MinATRDollars <= 0) return null;
+            if (CurrentBars[0] < ResearchATRPeriod) return "ATR $ needs more bars";
+            double value = atr[0] * Instrument.MasterInstrument.PointValue;
+            if (!(value >= MinATRDollars))
+                return string.Format("ATR(14) ${0:0} per contract < ${1:0}", value, MinATRDollars);
+            return null;
+        }
+
+        // Volatility regime: NATR of the area ATR (about the last 10 trading days with 920 15m bars)
+        // must be at least MinRegimeNATR. Returns why an entry is rejected, or null.
+        private string RegimeCheck()
+        {
+            if (MinRegimeNATR <= 0) return null;
+            if (CurrentBars[0] < AreaATRPeriod) return "regime NATR needs more bars";
+            double value = NATR(areaAtr, 0);
+            if (double.IsNaN(value) || value < MinRegimeNATR)
+                return string.Format("regime NATR(ATR {0}) {1:0.000}%", AreaATRPeriod, value);
+            return null;
         }
 
         // NATR = ATR / close x 100 (% of price), barsAgo chart bars back; NaN when not computable.
@@ -848,7 +875,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         // MACD exits, at each chart-bar close. The exit itself is done on the 1m bar that closes
         // with this chart bar (processed after it), and fills at the next 1m open.
-        // Level 0 (the trade's MACD) uses the histogram and slope exits of 07; a higher level its
+        // Level 0 (the trade's MACD) uses the histogram exit of 07; a higher level its
         // own histogram exit in 07b. When the current level's exit is due, the next enabled level
         // passes the hand-over condition and (HandoverSMAStacked) the SMAs are stacked, the trade
         // is handed over to that level instead.
@@ -858,9 +885,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 || exitPending || exitDue != null || entryTime == DateTime.MinValue) return;
             if (exitLevel < 0) exitLevel = 0;
             string due = exitLevel == 0
-                ? MacdExitDue(activeMacd, EnableHistExit ? HistExitPct : 0, EnableSlopeExit, SlopeExitValue, SlopeExitBars,
-                    areaAtr, 1, ref tradeSawSide, "")
-                : MacdExitDue(levelMacd[exitLevel], LevelHistPct(exitLevel), false, 0, 1, areaAtr, 1, ref levelSawSide, LevelName[exitLevel]);
+                ? MacdExitDue(activeMacd, EnableHistExit ? HistExitPct : 0, ref tradeSawSide, "")
+                : MacdExitDue(levelMacd[exitLevel], LevelHistPct(exitLevel), ref levelSawSide, LevelName[exitLevel]);
             if (due == null) return;
             int next = NextLevel(exitLevel);
             if (next > 0 && (!HandoverSMAStacked || SMAsStacked()) && HandoverOk(next))
@@ -879,12 +905,10 @@ namespace NinjaTrader.NinjaScript.Strategies
             exitDue = due;
         }
 
-        // The exit of one MACD that is due, or null. Histogram: at most histPct % of its largest
-        // bar since the zero cross, or crossed zero against the trade after it was on the trade's
-        // side. Slope: (MACD line now - n bars of the level ago) / n, in % of the level's ATR,
-        // below slopeValue (n = slopeBars bars of the level = slopeBars x barsPerLevel chart bars).
-        private string MacdExitDue(MacdArea m, double histPct, bool slopeOn, double slopeValue, int slopeBars,
-            ATR unitAtr, int barsPerLevel, ref bool sawSide, string suffix)
+        // The exit of one MACD that is due, or null: the histogram is at most histPct % of its
+        // largest bar since the zero cross, or crossed zero against the trade after it was on the
+        // trade's side.
+        private string MacdExitDue(MacdArea m, double histPct, ref bool sawSide, string suffix)
         {
             if (histPct > 0)
             {
@@ -895,14 +919,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                     if (h <= m.HistMax * histPct / 100) return "HistExit" + suffix;
                 }
                 else if (sawSide) return "HistExit" + suffix;
-            }
-            if (slopeOn)
-            {
-                int levelBars = Math.Max(1, slopeBars), n = levelBars * barsPerLevel;
-                double unit = unitAtr[0] / 100;     // 1 % of the level's ATR, in points
-                if (CurrentBar >= m.Warmup + n && unit > 0 && !double.IsInfinity(unit)
-                    && tradeDir * (m.Macd.Default[0] - m.Macd.Default[n]) / levelBars / unit < slopeValue)
-                    return "SlopeExit" + suffix;
             }
             return null;
         }
@@ -1165,7 +1181,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             exportEntryAtr = double.NaN;
             exportExitTime = DateTime.MinValue;
             exportExitName = null;
-            ctxArea = ctxCrossAge = ctxSmaDistAtr = ctxAtrRatio = ctxSlope = ctxNatr1 = ctxNatr2 = double.NaN;
+            ctxArea = ctxCrossAge = ctxSmaDistAtr = ctxAtrRatio = ctxSlope = ctxNatr1 = ctxNatr2 = ctxRegime = double.NaN;
             ctxStack = false;
             ctxAgainst1h = ctxAgainst4h = -1;
             ctx15v1h = ctx15v4h = ctxClose1h = ctxClose4h = ctxSlope1h = ctxSlope4h = ctxRange1d = double.NaN;
@@ -1236,7 +1252,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (order.Name == AddStopName) addStopOrder = Order.IsTerminalState(orderState) ? null : order;
             if (addSignal != null && order.Name == addSignal && Order.IsTerminalState(orderState)) addOrder = null;
             // A market exit that was not filled may be tried again.
-            if ((order.Name.StartsWith("HistExit") || order.Name.StartsWith("SlopeExit")) && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
+            if ((order.Name.StartsWith("HistExit")) && (orderState == OrderState.Cancelled || orderState == OrderState.Rejected))
                 exitPending = false;
         }
 
@@ -1263,6 +1279,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ? (tfSma[0][0] - tfSma[0][SlopeBars]) / SlopeBars : double.NaN;
             ctxNatr1 = CurrentBars[0] >= ATRFilterPeriod ? NATR(natr1Atr, 0) : double.NaN;
             ctxNatr2 = CurrentBars[0] >= ATRFilter2Period ? NATR(natr2Atr, 0) : double.NaN;
+            ctxRegime = CurrentBars[0] >= AreaATRPeriod ? NATR(areaAtr, 0) : double.NaN;
             ctxVolume = Volumes[0][0];
             ctxVolShort = ShortVolume();
             ctxVolRatio = volMedian > 0 ? ctxVolShort / volMedian : double.NaN;
@@ -1298,7 +1315,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 exportRunFolder = folder;
                 exportTradeCount = 0;
                 exportTrades = ExportFile(folder, "Trades",
-                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,contracts,atr_entry,area_atr_pct,bars_since_cross,sma_dist_atr,sma_stack,atr_ratio,sma_slope_pts,atr_f1_natr,atr_f2_natr,sma_against_1h_bars,sma_against_4h_bars,sma15_1h_atr,sma15_4h_atr,close_1h_atr,close_4h_atr,slope_1h_atr,slope_4h_atr,range_1d_pos,volume,vol_short,vol_median_ratio");
+                    "trade_id,signal,entry_type,direction,entry_time,entry_price,exit_time,exit_price,exit_reason,points,currency,mfe_points,mae_points,minutes,bars,contracts,atr_entry,area_atr_pct,bars_since_cross,sma_dist_atr,sma_stack,atr_ratio,sma_slope_pts,atr_f1_natr,atr_f2_natr,sma_against_1h_bars,sma_against_4h_bars,sma15_1h_atr,sma15_4h_atr,close_1h_atr,close_4h_atr,slope_1h_atr,slope_4h_atr,range_1d_pos,volume,vol_short,vol_median_ratio,regime_natr");
                 exportPaths = ExportFile(folder, "TradePaths",
                     "trade_id,time,bar,open,high,low,close,close_points,bar_best_points,bar_worst_points,mfe_points,mae_points");
                 using (StreamWriter parameters = ExportFile(folder, "Parameters", "parameter,value"))
@@ -1359,7 +1376,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                     (exportExitTime - entryTime).TotalMinutes, exportBars, (int)exportEntryQty, exportEntryAtr,
                     ctxArea, ctxCrossAge, ctxSmaDistAtr, ctxStack, ctxAtrRatio, ctxSlope, ctxNatr1, ctxNatr2, ctxAgainst1h, ctxAgainst4h,
                     ctx15v1h, ctx15v4h, ctxClose1h, ctxClose4h, ctxSlope1h, ctxSlope4h, ctxRange1d,
-                    ctxVolume, ctxVolShort, ctxVolRatio);
+                    ctxVolume, ctxVolShort, ctxVolRatio, ctxRegime);
                 exportTradeCount++;
             });
         }
@@ -1443,7 +1460,11 @@ namespace NinjaTrader.NinjaScript.Strategies
             string text = "DornellMomentumStrategy v2 (area in % of ATR " + AreaATRPeriod + ")"
                 + AreaInfo(areaMain)
                 + NATRFilterInfo(1, natr1Atr, ATRFilterPeriod, MinNATR, MaxNATR, 1, 1)
-                + NATRFilterInfo(2, natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval);
+                + NATRFilterInfo(2, natr2Atr, ATRFilter2Period, MinNATR2, MaxNATR2, ATRFilter2Windows, ATRFilter2Interval)
+                + string.Format("\nVolatility regime, ATR({0}): {1:0.000}%{2}", AreaATRPeriod, NATR(areaAtr, 0),
+                    MinRegimeNATR <= 0 ? " (off)" : RegimeCheck() != null ? " (no entries: below " + MinRegimeNATR + "%)" : "")
+                + string.Format("\nATR(14) per contract: ${0:0}{1}", atr[0] * Instrument.MasterInstrument.PointValue,
+                    MinATRDollars <= 0 ? " (floor off)" : DollarCheck() != null ? " (no entries: below $" + MinATRDollars + ")" : "");
             if (Position.MarketPosition != MarketPosition.Flat)
                 text += string.Format("\nPosition ({0}): {1} {2} @ {3:0.00}, best {4:+0.00;-0.00;0.00} pts", activeEntry,
                     Position.MarketPosition, Position.Quantity, entryPrice, tradeDir * (bestPrice - entryPrice));
@@ -1598,6 +1619,16 @@ namespace NinjaTrader.NinjaScript.Strategies
         public int ATRFilter2Interval { get; set; }
 
         [NinjaScriptProperty]
+        [Range(0.0, 100.0)]
+        [Display(Name = "Volatility regime: minimum NATR of the area ATR (% of price; 0 = off)", Description = "No entry when ATR(area ATR length, 920 = about 10 trading days of 15m bars) / close x 100 is below this. MGC about 0.10-0.11, MES about 0.085.", GroupName = "05 - NATR filters", Order = 8)]
+        public double MinRegimeNATR { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 1000000.0)]
+        [Display(Name = "Dollar floor: minimum ATR(14) x point value ($ per contract; 0 = off)", Description = "No entry when a typical chart bar (ATR(14)) moves less than this many dollars per contract. MGC about 35.", GroupName = "05 - NATR filters", Order = 9)]
+        public double MinATRDollars { get; set; }
+
+        [NinjaScriptProperty]
         [Display(Name = "Entries: 15m SMA above (long) / below (short) the 1h SMA", GroupName = "06 - SMA filter", Order = 0)]
         public bool AreaSMA1h { get; set; }
 
@@ -1632,20 +1663,6 @@ namespace NinjaTrader.NinjaScript.Strategies
         [NinjaScriptProperty]
         [Display(Name = "Histogram exit: on", Description = "Turns the histogram exit on or off.", GroupName = "07 - Exits", Order = 2)]
         public bool EnableHistExit { get; set; }
-
-        [NinjaScriptProperty]
-        [Display(Name = "MACD slope exit: on", Description = "Exit when the slope of the trade's MACD line (not the histogram), in the trade's direction, falls below the value below. Checked at chart-bar closes; filled at the next 1m open.", GroupName = "07 - Exits", Order = 4)]
-        public bool EnableSlopeExit { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(-1000.0, 1000.0)]
-        [Display(Name = "MACD slope exit: when the slope is below (% of ATR per bar)", Description = "Slope = (MACD line now - MACD line n bars ago) / n, in % of the area ATR, positive in the trade's direction. 0 = exit when the MACD line stops rising (long) or falling (short); a positive value exits earlier, a negative value later.", GroupName = "07 - Exits", Order = 5)]
-        public double SlopeExitValue { get; set; }
-
-        [NinjaScriptProperty]
-        [Range(1, 100)]
-        [Display(Name = "MACD slope exit: slope over (chart bars)", Description = "1 = compare with the previous bar; more bars smooth the slope.", GroupName = "07 - Exits", Order = 6)]
-        public int SlopeExitBars { get; set; }
 
         [NinjaScriptProperty]
         [Range(0.0, 100.0)]

@@ -29,11 +29,12 @@ RESEARCH_DIR = r'C:\Users\mrwal\Dropbox\Trading\NinjaTrader\ResearchStatistics'
 START, END = '2021-12-10', '2026-12-31'
 
 # Built-in baseline (Dornell_Baseline + max distance 2.0), in NinjaTrader's names; also fills settings an
-# older export lacks.
+# older export lacks. The MACD slope exit was removed from the strategy 2026-12-31, so a newer export has
+# no EnableSlopeExit: it counts as off (older exports still carry their own value).
 DEFAULT_PARAMS = {
     'EntryFrom': '1300', 'EntryTo': '2100', 'NoEntryFrom': '1000', 'NoEntryTo': '1030',
-    'AreaSMA1h': 'True', 'AreaSMA1hRising': 'True', 'MinNATR': '0.1', 'MaxNATR': '0', 'SMA1hMinSlopeATR': '0', 'SMA1hMaxDistATR': '2',
-    'EntryPullbackATR': '0.1', 'EntryPullbackBars': '2', 'EnableSlopeExit': 'True', 'SlopeExitValue': '-40',
+    'AreaSMA1h': 'True', 'AreaSMA1hRising': 'True', 'MinNATR': '0.1', 'MaxNATR': '0', 'MinRegimeNATR': '0', 'MinATRDollars': '0', 'SMA1hMinSlopeATR': '0', 'SMA1hMaxDistATR': '2',
+    'EntryPullbackATR': '0.1', 'EntryPullbackBars': '2', 'EnableSlopeExit': 'False', 'SlopeExitValue': '-40',
     'SlopeExitBars': '3', 'HistExitPct': '20', 'Htf1hOn': 'True', 'Htf4hOn': 'True', 'HandoverPeakPct': '95',
     'Htf1hHistExitPct': '60', 'Htf4hHistExitPct': '80', 'Htf1hStopATR': '1.5', 'Htf4hStopATR': '2',
     'Contracts': '12', 'Partial1Percent': '40', 'Partial1NATR': '0.1', 'Partial2Percent': '40',
@@ -51,13 +52,13 @@ FIXED = {
 }
 
 # Every rule off. The histogram exit and the session close stay: they end the trade.
-BARE = dict(entry_from=0, entry_to=2400, noentry=None, sma=False, sma_rising=False, min_1hslope=0, min_natr=0, max_natr=0, max_ext=None,
+BARE = dict(entry_from=0, entry_to=2400, noentry=None, sma=False, sma_rising=False, min_1hslope=0, min_natr=0, max_natr=0, min_regime=0, min_atr_usd=0, max_ext=None,
             pullback=0, pb_bars=2, slope=None, slopebars=3, peak=1e9, lvl_pct=(60, 80), lvl_k=(1.5, 2.0),
             q=(0, 0), p1=0.1, p2=0.25, xa_p1=1.0, xa_p2=2.5, stop=100.0, xa_stop=0.0)
 # The rules in ladder order (entry filters, entry type, exits) and the replica settings each one sets.
 RULE_KEYS = [
     ('hours', ['entry_from', 'entry_to']), ('noentry', ['noentry']), ('sma', ['sma', 'sma_rising', 'min_1hslope']),
-    ('natr', ['min_natr', 'max_natr']), ('ext', ['max_ext']), ('pullback', ['pullback', 'pb_bars']),
+    ('natr', ['min_natr', 'max_natr', 'min_regime', 'min_atr_usd']), ('ext', ['max_ext']), ('pullback', ['pullback', 'pb_bars']),
     ('slope', ['slope', 'slopebars']), ('handover', ['peak', 'lvl_pct', 'lvl_k']),
     ('partials', ['q', 'p1', 'p2', 'xa_p1', 'xa_p2']), ('stop', ['stop', 'xa_stop']),
 ]
@@ -124,8 +125,10 @@ def baseline(params):
     labels['sma'] = ('Trend filter: 15m SMA > 1h SMA' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'Trend filter (off)'
     if f('SMA1hMinSlopeATR') > 0:
         labels['sma'] += ', 1h slope >= %g ATR' % f('SMA1hMinSlopeATR')
-    rules['natr'] = dict(min_natr=f('MinNATR'), max_natr=f('MaxNATR'))
-    labels['natr'] = 'Volatility: NATR(8) ' + natr_range(f('MinNATR'), f('MaxNATR'))
+    rules['natr'] = dict(min_natr=f('MinNATR'), max_natr=f('MaxNATR'), min_regime=f('MinRegimeNATR'), min_atr_usd=f('MinATRDollars'))
+    labels['natr'] = 'Volatility: NATR(8) ' + natr_range(f('MinNATR'), f('MaxNATR')) + (
+        ', regime NATR(920) >= %g' % f('MinRegimeNATR') if f('MinRegimeNATR') > 0 else '') + (
+        ', ATR(14) >= $%g' % f('MinATRDollars') if f('MinATRDollars') > 0 else '')
     rules['ext'] = dict(max_ext=f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else None)
     labels['ext'] = 'Max 15m-1h SMA distance %g ATR' % f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else 'Max SMA distance (off)'
     rules['pullback'] = dict(pullback=f('EntryPullbackATR'), pb_bars=int(f('EntryPullbackBars')))
@@ -168,7 +171,7 @@ def short_values(params):
         'noentry': '%s-%s NY' % (hhmm(ne[0]), hhmm(ne[1])) if ne[0] != ne[1] else 'off',
         'sma': (('15m>1h' + (' or 1h rising' if b('AreaSMA1hRising') else '')) if b('AreaSMA1h') else 'off')
                + (', slope >= %g' % f('SMA1hMinSlopeATR') if f('SMA1hMinSlopeATR') > 0 else ''),
-        'natr': natr_range(f('MinNATR'), f('MaxNATR')),
+        'natr': natr_range(f('MinNATR'), f('MaxNATR')) + (', regime >= %g' % f('MinRegimeNATR') if f('MinRegimeNATR') > 0 else '') + (', ATR >= $%g' % f('MinATRDollars') if f('MinATRDollars') > 0 else ''),
         'ext': '%g ATR' % f('SMA1hMaxDistATR') if f('SMA1hMaxDistATR') > 0 else 'off',
         'pullback': '%g ATR' % f('EntryPullbackATR') if f('EntryPullbackATR') > 0 else 'off',
         'slope': '%g / %d bars' % (f('SlopeExitValue'), int(f('SlopeExitBars'))) if b('EnableSlopeExit') else 'off',

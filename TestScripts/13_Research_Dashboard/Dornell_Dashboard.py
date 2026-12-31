@@ -1324,7 +1324,7 @@ function rpInTrade(run, f, units) {
     const t = it.t;
     if (m >= t[C.min]) return { open: false, mfe: t[C.mfe], mae: t[C.mae], now: t[C.pts] };
     const i = Math.min(Math.floor(m), it.mfe.length) - 1;
-    const now = valueAtMinute(it.path, m);
+    const now = valueAtMinute(it.path, Math.floor(m));   // completed minutes only, like MFE / MAE
     return { open: true, mfe: Math.max(0, i >= 0 ? it.mfe[i] : 0), mae: Math.min(0, i >= 0 ? it.mae[i] : 0), now: now === null ? t[C.pts] : now };
   };
   // axes: 1st-99th percentile of what is reached within the replay, so a few outliers don't squash the rest

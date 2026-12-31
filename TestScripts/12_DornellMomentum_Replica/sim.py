@@ -196,6 +196,12 @@ def filters(mk, i, t_hhmm, t_ny, p, d=1):
     if p.get('max_natr', 0) > 0:                     # NT MaxNATR: no entry when NATR(8) is above it
         if i < 8 or mk.atr8[i] / mk.C[i] * 100 > p['max_natr']:
             return 'natr'
+    if p.get('min_regime', 0) > 0:                   # NT MinRegimeNATR: ATR(920) / close x 100 below it
+        if i < 920 or mk.atr920[i] / mk.C[i] * 100 < p['min_regime']:
+            return 'regime'
+    if p.get('min_atr_usd', 0) > 0:                  # NT MinATRDollars: ATR(14) x point value below it
+        if i < 14 or not (mk.atr14[i] * PV >= p['min_atr_usd']):
+            return 'atr $'
     a = mk.atr14[i]
     if p['max_ext'] is not None and d * (mk.s15[i] - mk.s1h[i]) / a > p['max_ext']:
         return 'ext'
@@ -248,7 +254,7 @@ def sim_trade(mk, t_dec, i, ref, p, d=1):
     exits = []
     stk = mk.stacked if d > 0 else mk.stacked_dn
     j = np.searchsorted(T, t1[ke], 'left')
-    level = 0; saw = False; trail = np.nan; due = None
+    level = 0; saw = False; trail = np.nan; due = None; bestC = np.nan
     k = ke
     ib = p['intra']; ib_cnt = 0
     best = fill; te = p['time_exit']
@@ -295,6 +301,13 @@ def sim_trade(mk, t_dec, i, ref, p, d=1):
                 elif level > 0 and d * (mk.C[j] - trail) > 0:
                     trail = mk.C[j]
                     S = _hstop(mk, j, level, trail, S, p, d)
+                elif level == 0 and p.get('trail_k'):
+                    # trailing stop (test only, not in NT): best chart-bar close since entry - trail_k x ATR(14),
+                    # once that close is trail_act % in profit; only tighter
+                    bestC = mk.C[j] if np.isnan(bestC) else (max(bestC, mk.C[j]) if d > 0 else min(bestC, mk.C[j]))
+                    if d * (bestC - fill) >= fill * p.get('trail_act', 0) / 100:
+                        newS = float(rt(bestC - d * p['trail_k'] * mk.atr14[j]))
+                        if d * (newS - S) > 0: S = newS
             j += 1
         # intrabar histogram exit (level 0): the 15m histogram as if the forming bar closed now
         if ib and due is None and level == 0 and k > ke and j - 1 > i and T[j - 1] != t1[k] and j < mk.n:
